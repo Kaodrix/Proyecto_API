@@ -6,49 +6,75 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from openai import AsyncOpenAI
-from typer import prompt
+from anthropic import AsyncAnthropic
 
 load_dotenv()
 
-MAX_JUDGE_TOKENS = int(os.getenv("MAX_JUDGE_TOKENS", "420"))
+MAX_JUDGE_TOKENS = int(os.getenv("MAX_JUDGE_TOKENS", "800"))
 
-# Registro de jueces disponibles según claves en .env (prioriza modelos rápidos y económicos)
+# Jueces de gama media (mayor precisión en preguntas causales, comparativas y procedimentales)
 JUDGE_CONFIGS = {
     "gemini": {
         "env_key": "GEMINI_API_KEY",
         "label": "Gemini",
-        "default_model": os.getenv("GEMINI_JUDGE_MODEL", "gemini-3.5-flash-lite"),
-        "fallback_model": "gemini-helium",
+        "default_model": os.getenv("GEMINI_JUDGE_MODEL", "gemini-helium"),
+        "fallback_model": "gemini-3.5-flash-lite",
         "base_url": None,
         "supports_temperature": True,
     },
     "openai": {
         "env_key": "OPENAI_API_KEY",
         "label": "OpenAI",
-        "default_model": os.getenv("OPENAI_JUDGE_MODEL", "gpt-6.2-sol"),
+        "default_model": os.getenv("OPENAI_JUDGE_MODEL", "gpt-6.1-terra"),
         "base_url": None,
         "supports_temperature": False,
     },
     "deepseek": {
         "env_key": "DEEPSEEK_API_KEY",
         "label": "DeepSeek",
-        "default_model": os.getenv("DEEPSEEK_JUDGE_MODEL", "deepseek-flash"),
+        "default_model": os.getenv("DEEPSEEK_JUDGE_MODEL", "deepseek-v4-pro"),
         "base_url": "https://api.deepseek.com",
         "supports_temperature": True,
     },
     "grok": {
         "env_key": "XAI_API_KEY",
         "label": "Grok (xAI)",
-        "default_model": os.getenv("GROK_JUDGE_MODEL", "grok-4-1-fast"),
+        "default_model": os.getenv("GROK_JUDGE_MODEL", "grok-4.3"),
         "base_url": "https://api.x.ai/v1",
         "supports_temperature": True,
+        "extra_body": {"reasoning_effort": "none"},
     },
     "meta": {
         "env_key": "GROQ_API_KEY",
         "label": "Meta (Groq)",
-        "default_model": os.getenv("META_JUDGE_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
+        "default_model": os.getenv("META_JUDGE_MODEL", "meta-llama/llama-4-maverick-17b-128e-instruct"),
         "base_url": "https://api.groq.com/openai/v1",
         "supports_temperature": True,
+    },
+    "mistral": {
+        "env_key": "MISTRAL_API_KEY",
+        "label": "Mistral AI",
+        "default_model": os.getenv("MISTRAL_JUDGE_MODEL", "mistral-large-latest"),
+        "base_url": "https://api.mistral.ai/v1",
+        "supports_temperature": True,
+    },
+    "qwen": {
+        "env_key": "DASHSCOPE_API_KEY",
+        "label": "Qwen (Alibaba)",
+        "default_model": os.getenv("QWEN_JUDGE_MODEL", "qwen3.7-plus"),
+        "base_url": os.getenv(
+            "QWEN_BASE_URL",
+            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        ),
+        "supports_temperature": True,
+        "extra_body": {"enable_thinking": False},
+    },
+    "claude": {
+        "env_key": "ANTHROPIC_API_KEY",
+        "label": "Claude (Anthropic)",
+        "default_model": os.getenv("CLAUDE_JUDGE_MODEL", "claude-sonnet-5-6"),
+        "base_url": None,
+        "supports_temperature": False,
     },
 }
 
@@ -86,7 +112,6 @@ def resolve_two_judges(
         )
 
     prov = (evaluated_provider or "").lower()
-    # Orden preferido: primero los que NO coinciden con la familia evaluada
     external = [k for k in available if not prov.startswith(k)]
     same = [k for k in available if prov.startswith(k)]
     preferred_order = external + same
@@ -137,29 +162,36 @@ async def _retry_transient(coro_factory, max_retries: int = 4):
             wait_sec = (float(match.group(1)) + 0.5) if match else (3.0 * (2 ** attempt))
             await asyncio.sleep(wait_sec)
 
-async def _call_deepseek_json(prompt: str, max_retries: int = 3) -> dict:
+
+async def _call_deepseek_json(
+    prompt: str,
+    model: str,
+    max_output_tokens: int,
+    max_retries: int = 3,
+) -> tuple[dict, dict]:
     client = AsyncOpenAI(
         api_key=os.getenv("DEEPSEEK_API_KEY"),
         base_url="https://api.deepseek.com",
     )
-    model = os.getenv("DEEPSEEK_JUDGE_MODEL", "deepseek-flash")
-    max_tokens = 2048
+    max_tokens = max(max_output_tokens, 1024)
     last_err = None
 
     for attempt in range(max_retries):
-        resp = await client.chat.completions.create(
-            model=model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Responde únicamente con un objeto JSON válido, completo y sin texto adicional.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.0,
-            max_tokens=max_tokens,
-            extra_body={"reasoning_effort": "none"},
+        resp = await _retry_transient(
+            lambda mt=max_tokens: client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Eres un evaluador científico estricto. Responde únicamente con un objeto JSON válido, completo y sin texto adicional.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.0,
+                max_tokens=mt,
+                extra_body={"reasoning_effort": "none"},
+            )
         )
         choice = resp.choices[0]
         raw = (choice.message.content or "").strip()
@@ -170,14 +202,49 @@ async def _call_deepseek_json(prompt: str, max_retries: int = 3) -> dict:
             continue
 
         try:
-            return json.loads(raw)
+            parsed = _extract_json(raw)
+            usage = getattr(resp, "usage", None)
+            meta = {
+                "model": model,
+                "tokens_in": int(getattr(usage, "prompt_tokens", 0) or 0),
+                "tokens_out": int(getattr(usage, "completion_tokens", 0) or 0),
+            }
+            return parsed, meta
         except json.JSONDecodeError as e:
             last_err = e
             if choice.finish_reason == "length":
-                max_tokens = min(max_tokens * 2, 8192)
+                max_tokens = min(max_tokens * 2, 4096)
             await asyncio.sleep(1.0 * (attempt + 1))
 
     raise RuntimeError(f"Error en juez deepseek tras {max_retries} intentos: {last_err}")
+
+async def _call_claude_json(
+    prompt: str,
+    model: str,
+    max_output_tokens: int,
+) -> tuple[dict, dict]:
+    client = AsyncAnthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+    # En Claude Sonnet 5.6 el pensamiento adaptativo cuenta dentro de max_tokens
+    max_tokens = max(max_output_tokens, 2048)
+
+    resp = await _retry_transient(
+        lambda: client.messages.create(
+            model=model,
+            max_tokens=max_tokens,
+            system="Eres un evaluador científico estricto. Responde ÚNICAMENTE con un objeto JSON válido, sin Markdown ni texto adicional.",
+            messages=[{"role": "user", "content": prompt}],
+        )
+    )
+    text_parts = [b.text for b in resp.content if getattr(b, "type", "") == "text"]
+    raw_text = "\n".join(text_parts).strip()
+
+    usage = getattr(resp, "usage", None)
+    meta = {
+        "model": model,
+        "tokens_in": int(getattr(usage, "input_tokens", 0) or 0),
+        "tokens_out": int(getattr(usage, "output_tokens", 0) or 0),
+    }
+    return _extract_json(raw_text), meta
 
 async def call_judge_json(
     prompt: str,
@@ -225,8 +292,11 @@ async def call_judge_json(
                     raise
 
     if judge_provider == "deepseek":
-        return await _call_deepseek_json(prompt)
-    
+        return await _call_deepseek_json(prompt, cfg["default_model"], max_output_tokens)
+
+    if judge_provider == "claude":
+        return await _call_claude_json(prompt, cfg["default_model"], max_output_tokens)
+
     client = AsyncOpenAI(api_key=api_key, base_url=cfg["base_url"])
     model_name = cfg["default_model"]
     params = {
@@ -237,6 +307,8 @@ async def call_judge_json(
         ],
         "response_format": {"type": "json_object"},
     }
+    if cfg.get("extra_body"):
+        params["extra_body"] = cfg["extra_body"]
     if cfg.get("supports_temperature", True):
         params["temperature"] = 0.0
         params["max_tokens"] = max_output_tokens

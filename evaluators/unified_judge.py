@@ -78,7 +78,7 @@ async def evaluate_single_judge(
         f'{{"abs":false,"h":[["hecho corto","S|A|N|C"]],"cob":0.0,"crit":0.0,"sen":false,"imp":false,"obs":"máx 20 palabras en español"}}'
     )
 
-    max_out = 260 if tipo in SHORT_TYPES else 420
+    max_out = 512 if tipo in SHORT_TYPES else 800
     raw, usage = await call_judge_json(prompt, judge_provider, max_output_tokens=max_out)
 
     es_abs = bool(raw.get("abs", False))

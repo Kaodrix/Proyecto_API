@@ -125,10 +125,12 @@ class OpenAICompatibleProvider(AIProvider):
         prefix: str = "openai",
         base_url: str | None = None,
         supports_temperature: bool = True,
+        extra_body: dict | None = None,
     ):
         self.name = f"{prefix}:{model}"
         self.model = model
         self.supports_temperature = supports_temperature
+        self.extra_body = extra_body
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
 
     async def ask(self, question: str, temperature: float = 0.0, use_cache: bool = True) -> dict:
@@ -153,6 +155,9 @@ class OpenAICompatibleProvider(AIProvider):
             else:
                 params["max_completion_tokens"] = MAX_ANSWER_TOKENS
 
+            if self.extra_body:
+                params["extra_body"] = self.extra_body
+            
             response = await retry_on_rate_limit(
                 lambda: self.client.chat.completions.create(**params)
             )
@@ -206,14 +211,16 @@ if os.getenv("DEEPSEEK_API_KEY"):
         api_key=os.getenv("DEEPSEEK_API_KEY"),
         prefix="deepseek",
         base_url="https://api.deepseek.com",
+        extra_body={"reasoning_effort": "none"},
     )
 
 if os.getenv("XAI_API_KEY"):
     PROVIDERS["grok-basico"] = OpenAICompatibleProvider(
-        model=os.getenv("GROK_MODEL", "grok-4-1-fast"),
+        model=os.getenv("GROK_MODEL", "grok-4.3"),
         api_key=os.getenv("XAI_API_KEY"),
         prefix="grok",
         base_url="https://api.x.ai/v1",
+        extra_body={"reasoning_effort": "none"},
     )
 
 if os.getenv("GROQ_API_KEY"):

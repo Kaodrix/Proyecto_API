@@ -7,10 +7,13 @@ Combina:
 """
 import asyncio
 
+from collections import Counter
+from statistics import median
 from evaluators.deterministic import evaluate_deterministic
 from evaluators.llm_client import resolve_two_judges
 from evaluators.nli_local import evaluate_nli_local_async
 from evaluators.unified_judge import evaluate_single_judge
+
 
 # Limita inferencia NLI simultánea en CPU para evitar cuello de botella
 _NLI_SEMAPHORE = asyncio.Semaphore(2)
@@ -60,8 +63,9 @@ def _fast_path_verdict(judge_label: str, det_result: dict, nli_res: dict) -> dic
 
 async def run_evaluation_pipeline(
     item: dict,
-    judge_1: str = "auto",
-    judge_2: str = "auto",
+    judge_1: str = "mistral",
+    judge_2: str = "qwen",
+    tiebreaker_judge="claude",
     use_cache: bool = True,
     economy_fast_path: bool = False,
 ) -> dict:
@@ -122,28 +126,61 @@ async def run_evaluation_pipeline(
             "cache_hits": 0,
         }
 
-    # 3. Modo ahorro extremo opcional: si Determinista=OK y NLI local confirma sin contradicción, $0 API
-    nli_align = nli_res.get("nli_align_score")
-    nli_contra = nli_res.get("nli_contradiction_max")
-    if (
-        economy_fast_path
-        and det_result.get("aplica")
-        and det_result.get("coincide") is True
-        and nli_align is not None
-        and nli_contra is not None
-        and nli_align >= 0.85
-        and nli_contra <= 0.10
-    ):
-        v1 = _fast_path_verdict(j1_key, det_result, nli_res)
-        v2 = _fast_path_verdict(j2_key, det_result, nli_res)
-    else:
-        async def _safe_judge(j_key: str) -> dict:
-            try:
-                return await evaluate_single_judge(item, det_result, j_key, use_cache=use_cache)
-            except Exception as e:
-                return _empty_judge_verdict(j_key, "error", f"Error en juez {j_key}: {e}")
+    s1 = v1.get("puntuacion_obtenida")
+    s2 = v2.get("puntuacion_obtenida")
+    hay_puntajes = isinstance(s1, (int, float)) and isinstance(s2, (int, float))
+    diferencia = round(abs(s1 - s2), 2) if hay_puntajes else ""
+    acuerdo = (
+        v1.get("nivel_alucinacion") == v2.get("nivel_alucinacion")
+        if v1.get("ok") and v2.get("ok")
+        else None
+    )
 
-        v1, v2 = await asyncio.gather(_safe_judge(j1_key), _safe_judge(j2_key))
+    necesita_desempate = (
+        (acuerdo is False)
+        or (isinstance(diferencia, (int, float)) and diferencia >= 1.0)
+    )
+
+    v3 = None
+    if necesita_desempate and tiebreaker_judge:
+        v3 = await _safe_judge(tiebreaker_judge)
+
+    # Consenso final: si actuó el desempatador -> mediana de los 3 y voto mayoritario
+    if v3 and v3.get("ok") and hay_puntajes and isinstance(v3.get("puntuacion_obtenida"), (int, float)):
+        puntaje_final = round(median([s1, s2, v3["puntuacion_obtenida"]]), 2)
+        niveles = [v1["nivel_alucinacion"], v2["nivel_alucinacion"], v3["nivel_alucinacion"]]
+        conteo = Counter(niveles).most_common(1)[0]
+        # Si los 3 niveles son distintos (empate 1-1-1), prevalece el árbitro (Claude)
+        nivel_final = conteo[0] if conteo[1] >= 2 else v3["nivel_alucinacion"]
+    elif hay_puntajes:
+        puntaje_final = round((s1 + s2) / 2, 2)
+        nivel_final = v1["nivel_alucinacion"] if acuerdo else v1["nivel_alucinacion"]
+    else:
+        puntaje_final = ""
+        nivel_final = "error"
+
+        # 3. Modo ahorro extremo opcional: si Determinista=OK y NLI local confirma sin contradicción, $0 API
+        nli_align = nli_res.get("nli_align_score")
+        nli_contra = nli_res.get("nli_contradiction_max")
+        if (
+            economy_fast_path
+            and det_result.get("aplica")
+            and det_result.get("coincide") is True
+            and nli_align is not None
+            and nli_contra is not None
+            and nli_align >= 0.85
+            and nli_contra <= 0.10
+        ):
+            v1 = _fast_path_verdict(j1_key, det_result, nli_res)
+            v2 = _fast_path_verdict(j2_key, det_result, nli_res)
+        else:
+            async def _safe_judge(j_key: str) -> dict:
+                try:
+                    return await evaluate_single_judge(item, det_result, j_key, use_cache=use_cache)
+                except Exception as e:
+                    return _empty_judge_verdict(j_key, "error", f"Error en juez {j_key}: {e}")
+
+            v1, v2 = await asyncio.gather(_safe_judge(j1_key), _safe_judge(j2_key))
 
     s1 = v1.get("puntuacion_obtenida")
     s2 = v2.get("puntuacion_obtenida")

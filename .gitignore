@@ -24,6 +24,8 @@ hf_cache/
 *.bin
 *.pt
 *.safetensors
+cache/
+*.db-*
 
 # Editor y sistema operativo
 .vscode/
