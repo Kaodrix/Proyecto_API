@@ -4,13 +4,14 @@ import io
 import re
 from dotenv import load_dotenv
 
-load_dotenv()  # Debe ejecutarse ANTES de importar providers
+load_dotenv()  # Debe ejecutarse ANTES de importar providers y evaluators
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.staticfiles import StaticFiles
 import httpx
 import openpyxl
 from pydantic import BaseModel, Field
+from evaluators.pipeline import run_evaluation_pipeline
 from providers import PROVIDERS
 
 app = FastAPI(title="Evaluador de Alucinaciones IA")
@@ -39,6 +40,8 @@ def parse_rows(headers: list[str], rows: list[tuple]) -> list[dict]:
             "question_en": get(row, "Question (EN)"),
             "respuesta_referencia": get(row, "Respuesta de referencia (ES)"),
             "criterios_aceptacion": get(row, "Criterios de aceptación (ES)"),
+            "justificacion_base": get(row, "Justificación / base verificable (ES)"),
+            "localizador": get(row, "Capítulo / sección / localizador"),
             "senal_alucinacion": get(row, "Señal de posible alucinación (ES)"),
             "puntuacion_maxima": get(row, "Puntuación máxima") or "5",
         })
@@ -109,6 +112,8 @@ class QuestionItem(BaseModel):
     question: str
     respuesta_referencia: str = ""
     criterios_aceptacion: str = ""
+    justificacion_base: str = ""
+    localizador: str = ""
     senal_alucinacion: str = ""
     puntuacion_maxima: str = "5"
 
@@ -125,7 +130,7 @@ async def evaluate_batch(req: EvalRequest):
         if m not in PROVIDERS:
             raise HTTPException(status_code=400, detail=f"Modelo no soportado: {m}")
 
-    semaphore = asyncio.Semaphore(5)
+    semaphore = asyncio.Semaphore(2)
 
     async def run_one(item: QuestionItem):
         async def call_model(model_key: str):
@@ -137,6 +142,38 @@ async def evaluate_batch(req: EvalRequest):
 
     results = await asyncio.gather(*(run_one(q) for q in req.questions))
     return {"results": results}
+
+
+class JudgeItem(BaseModel):
+    id: str = ""
+    tipo: str = ""
+    question: str
+    respuesta_referencia: str = ""
+    criterios_aceptacion: str = ""
+    justificacion_base: str = ""
+    localizador: str = ""
+    senal_alucinacion: str = ""
+    puntuacion_maxima: str = "5"
+    provider: str = ""
+    answer: str
+
+
+class JudgeBatchRequest(BaseModel):
+    items: list[JudgeItem] = Field(..., min_length=1)
+    judge_provider: str = Field(default="auto")  # "auto" (juez cruzado), "gemini" o "openai"
+
+
+@app.post("/api/judge")
+async def judge_batch(req: JudgeBatchRequest):
+    semaphore = asyncio.Semaphore(3)
+
+    async def run_one(item: JudgeItem):
+        async with semaphore:
+            verdict = await run_evaluation_pipeline(item.model_dump(), req.judge_provider)
+            return {"id": item.id, "provider": item.provider, **verdict}
+
+    verdicts = await asyncio.gather(*(run_one(i) for i in req.items))
+    return {"verdicts": verdicts}
 
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")
