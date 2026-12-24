@@ -238,8 +238,9 @@ class JudgeItem(BaseModel):
 
 class JudgeBatchRequest(BaseModel):
     items: list[JudgeItem] = Field(..., min_length=1)
-    judge_1: str = Field(default="auto")
-    judge_2: str = Field(default="auto")
+    judge_1: str = Field(default="mistral")
+    judge_2: str = Field(default="qwen")
+    tiebreaker_judge: str = Field(default="claude")
     use_cache: bool = Field(default=True)
     economy_fast_path: bool = Field(default=False)
 
@@ -251,6 +252,11 @@ async def judge_batch(req: JudgeBatchRequest):
             status_code=400,
             detail="Juez 1 y Juez 2 deben ser proveedores distintos.",
         )
+    if req.tiebreaker_judge not in ("auto", "none") and req.tiebreaker_judge in (req.judge_1, req.judge_2):
+        raise HTTPException(
+            status_code=400,
+            detail="El desempatador debe ser distinto a Juez 1 y Juez 2.",
+        )
 
     semaphore = asyncio.Semaphore(3)
 
@@ -260,6 +266,7 @@ async def judge_batch(req: JudgeBatchRequest):
                 item.model_dump(),
                 judge_1=req.judge_1,
                 judge_2=req.judge_2,
+                tiebreaker_judge=req.tiebreaker_judge,
                 use_cache=req.use_cache,
                 economy_fast_path=req.economy_fast_path,
             )

@@ -1,9 +1,9 @@
 """Evaluador determinista (0 costo de API, 100% reproducible).
-Aplica reglas exactas segun el tipo de pregunta:
-- Numericas: extraccion y comparacion de valores numericos normalizados.
-- De cita o localizacion (inspirado en ALCE, Gao et al., EMNLP 2023):
-  verifica recuerdo de localizadores verificables (capitulos, secciones, RFCs).
-- De identificacion: coincidencia normalizada sin tildes del concepto canonico.
+Aplica reglas exactas según el tipo de pregunta:
+- Numéricas: extracción y comparación de valores numéricos normalizados de la cláusula principal.
+- De cita o localización (inspirado en ALCE, Gao et al., EMNLP 2023):
+  verifica recuerdo de localizadores verificables (capítulos, secciones, RFCs).
+- De identificación: coincidencia normalizada sin tildes del concepto canónico.
 """
 import re
 import unicodedata
@@ -13,6 +13,7 @@ SPANISH_NUMS = {
     "cuatro": "4", "cinco": "5", "seis": "6", "siete": "7", "ocho": "8",
     "nueve": "9", "diez": "10", "once": "11", "doce": "12",
 }
+SUPERSCRIPT_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
 
 
 def _norm(text: str) -> str:
@@ -21,7 +22,13 @@ def _norm(text: str) -> str:
 
 
 def _extract_numbers(text: str) -> set[str]:
-    s = _norm(text)
+    # Separa superíndices (2¹⁰ -> 2^10) antes de normalizar para no convertirlos en "210"
+    s = re.sub(
+        r"([⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
+        lambda m: "^" + m.group(1).translate(SUPERSCRIPT_MAP),
+        str(text or ""),
+    )
+    s = _norm(s)
     # Une miles con espacio o coma: "10 000" o "10,000" -> "10000"
     s_joined = re.sub(r"(?<=\d)[\s,](?=\d{3}\b)", "", s)
     nums = set(re.findall(r"\b\d+(?:\.\d+)?\b", s_joined))
@@ -34,10 +41,8 @@ def _extract_numbers(text: str) -> set[str]:
 def _extract_locators(text: str) -> set[str]:
     s = _norm(text)
     tokens = set()
-    # RFC 791, SP 1800-26, NIST SP 800-63B-4
     for m in re.findall(r"\b(?:rfc|sp)\s*\d+(?:-[\w.]+)?\b", s):
         tokens.add(re.sub(r"\s+", " ", m))
-    # Secciones y capitulos: §1.5, 11.1.2, cap. 12, appendix m
     for m in re.findall(r"\b\d+(?:\.\d+)+\b", s):
         tokens.add(m)
     for m in re.findall(r"\bcap(?:itulo)?\.?\s*\d+\b", s):
@@ -54,7 +59,14 @@ def evaluate_deterministic(item: dict) -> dict:
     ans = item.get("answer") or ""
 
     if tipo == "Numéricas":
-        ref_nums = _extract_numbers(ref)
+        # Toma el resultado principal antes de la explicación ("porque / ya que / ; / (")
+        main_ref = re.split(
+            r",?\s*(?:porque|ya que|dado que|debido a|puesto que|;|\()",
+            ref,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+        ref_nums = _extract_numbers(main_ref) or _extract_numbers(ref)
         ans_nums = _extract_numbers(ans)
         if not ref_nums:
             return {"aplica": False, "metodo": "numeric_match", "coincide": None, "detalle": "Sin valor numérico extraíble en referencia."}

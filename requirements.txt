@@ -7,3 +7,6 @@ openpyxl
 python-multipart
 httpx
 openai
+anthropic
+transformers
+sentencepiece

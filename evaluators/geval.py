@@ -14,8 +14,8 @@ TYPE_RULES = {
 
 def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> tuple[float, str]:
     """Cálculo determinista en Python de la puntuación (0-5) y nivel de alucinación."""
-    cobertura = float(checks.get("cobertura_referencia", 0.0))      # 0.0, 0.5 o 1.0
-    criterios = float(checks.get("cumple_criterios", 0.0))          # 0.0, 0.5 o 1.0
+    cobertura = max(0.0, min(1.0, float(checks.get("cobertura_referencia", 0.0))))
+    criterios = max(0.0, min(1.0, float(checks.get("cumple_criterios", 0.0))))
     dispara_senal = bool(checks.get("dispara_senal_alucinacion", False))
     imprecision_menor = bool(checks.get("imprecision_menor", False))
 
@@ -34,11 +34,15 @@ def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> 
     # 2. Puntuación base 0-5 a partir de cobertura y criterios de aceptación
     score = 5.0 * (0.5 * cobertura + 0.5 * criterios)
 
-    # 3. Penalizaciones verificables en código
-    if det_result.get("aplica") and det_result.get("coincide") is False:
+    # 3. Penalizaciones verificables en código (sin anular al juez si confirmó 100% cobertura y criterios)
+    judge_confirms_full = (
+        cobertura >= 1.0 and criterios >= 1.0 and contra == 0 and not dispara_senal
+    )
+    if det_result.get("aplica") and det_result.get("coincide") is False and not judge_confirms_full:
         if det_result.get("metodo") in ("numeric_match", "citation_alce"):
             score = min(score, 1.0)
             nivel = "grave"
+
     if nivel == "grave":
         score -= max(1.5, 3.0 * tasa_aluc)
     elif nivel == "leve":

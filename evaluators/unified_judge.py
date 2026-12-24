@@ -6,7 +6,7 @@ from evaluators.cache import get_cached, make_cache_key, set_cached
 from evaluators.geval import TYPE_RULES, compute_score_and_level
 from evaluators.llm_client import call_judge_json, get_judge_model_name
 
-PROMPT_VERSION = "unified-v2"
+PROMPT_VERSION = "unified-v3"
 SHORT_TYPES = {"Numéricas", "De identificación", "De cita o localización"}
 STATE_MAP = {
     "S": "soportado",

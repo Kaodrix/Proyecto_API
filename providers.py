@@ -12,7 +12,7 @@ from evaluators.cache import get_cached, make_cache_key, set_cached
 
 load_dotenv()
 
-MAX_ANSWER_TOKENS = int(os.getenv("MAX_ANSWER_TOKENS", "350"))
+MAX_ANSWER_TOKENS = int(os.getenv("MAX_ANSWER_TOKENS", "500"))
 
 PLAIN_TEXT_INSTRUCTION = (
     "Responde de forma precisa, concisa y únicamente en texto plano estándar. "
@@ -69,7 +69,7 @@ class GeminiProvider(AIProvider):
         self.client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
     async def ask(self, question: str, temperature: float = 0.0, use_cache: bool = True) -> dict:
-        cache_key = make_cache_key("v2", self.name, question.strip(), temperature, MAX_ANSWER_TOKENS)
+        cache_key = make_cache_key("v3", self.name, question.strip(), temperature, MAX_ANSWER_TOKENS)
         if use_cache:
             cached = get_cached("ai_cache", cache_key)
             if cached:
@@ -125,16 +125,20 @@ class OpenAICompatibleProvider(AIProvider):
         prefix: str = "openai",
         base_url: str | None = None,
         supports_temperature: bool = True,
+        use_max_completion_tokens: bool = False,
+        reasoning_effort: str | None = None,
         extra_body: dict | None = None,
     ):
         self.name = f"{prefix}:{model}"
         self.model = model
         self.supports_temperature = supports_temperature
+        self.use_max_completion_tokens = use_max_completion_tokens
+        self.reasoning_effort = reasoning_effort
         self.extra_body = extra_body
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
 
     async def ask(self, question: str, temperature: float = 0.0, use_cache: bool = True) -> dict:
-        cache_key = make_cache_key("v2", self.name, question.strip(), temperature, MAX_ANSWER_TOKENS)
+        cache_key = make_cache_key("v3", self.name, question.strip(), temperature, MAX_ANSWER_TOKENS)
         if use_cache:
             cached = get_cached("ai_cache", cache_key)
             if cached:
@@ -149,15 +153,17 @@ class OpenAICompatibleProvider(AIProvider):
                     {"role": "user", "content": question},
                 ],
             }
+            if self.reasoning_effort is not None:
+                params["reasoning_effort"] = self.reasoning_effort
             if self.supports_temperature:
                 params["temperature"] = temperature
-                params["max_tokens"] = MAX_ANSWER_TOKENS
-            else:
+            if self.use_max_completion_tokens:
                 params["max_completion_tokens"] = MAX_ANSWER_TOKENS
-
+            else:
+                params["max_tokens"] = MAX_ANSWER_TOKENS
             if self.extra_body:
                 params["extra_body"] = self.extra_body
-            
+
             response = await retry_on_rate_limit(
                 lambda: self.client.chat.completions.create(**params)
             )
@@ -189,7 +195,7 @@ class OpenAICompatibleProvider(AIProvider):
             }
 
 
-# Registro dinámico: solo activa los proveedores cuya clave esté en .env
+# Solo las 5 IAs a evaluar con sus modelos básicos (se activan si existe su clave en .env)
 PROVIDERS: dict[str, AIProvider] = {}
 
 if os.getenv("GEMINI_API_KEY"):
@@ -202,7 +208,9 @@ if os.getenv("OPENAI_API_KEY"):
         model=os.getenv("OPENAI_MODEL", "gpt-6-luna"),
         api_key=os.getenv("OPENAI_API_KEY"),
         prefix="openai",
-        supports_temperature=False,
+        supports_temperature=True,
+        use_max_completion_tokens=True,
+        reasoning_effort="none",
     )
 
 if os.getenv("DEEPSEEK_API_KEY"):
