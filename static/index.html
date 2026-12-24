@@ -2,16 +2,18 @@
 <html lang="es">
 <head>
   <meta charset="UTF-8" />
-  <title>Evaluador Científico de Alucinaciones — Benchmark</title>
+  <title>Evaluador Científico de Alucinaciones — Benchmark (2 Jueces)</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 1320px; margin: 1.5rem auto; padding: 0 1rem; color: #202124; }
+    body { font-family: system-ui, sans-serif; max-width: 1440px; margin: 1.5rem auto; padding: 0 1rem; color: #202124; }
     .panel { background: #f8f9fa; border: 1px solid #e0e0e0; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
     .row { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; margin-top: .5rem; }
-    input[type="text"], input[type="number"], select { padding: .45rem .6rem; border: 1px solid #ccc; border-radius: 6px; }
+    input[type="text"], input[type="number"], select { padding: .45rem .6rem; border: 1px solid #ccc; border-radius: 6px; background: #fff; }
     button { padding: .5rem 1rem; cursor: pointer; background: #1a73e8; color: #fff; border: 0; border-radius: 6px; font-weight: 500; }
+    button.btn-secondary { background: #5f6368; }
+    button.btn-danger { background: #d93025; }
     button:disabled { opacity: .5; cursor: not-allowed; }
     table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 13px; }
-    th, td { border: 1px solid #ddd; padding: .6rem; vertical-align: top; text-align: left; }
+    th, td { border: 1px solid #ddd; padding: .55rem; vertical-align: top; text-align: left; }
     th { background: #f1f3f4; }
     .meta { color: #555; font-size: 12px; margin-top: 4px; }
     .signal { color: #b00020; font-size: 12px; margin-top: 6px; }
@@ -19,6 +21,8 @@
     .b-ninguna { background: #e6f4ea; color: #137333; }
     .b-leve { background: #fef7e0; color: #b06000; }
     .b-grave { background: #fce8e6; color: #c5221f; }
+    .b-cache { background: #e8f0fe; color: #1967d2; margin-left: 4px; }
+    .usage-bar { background: #eef3fd; border: 1px solid #d2e3fc; border-radius: 6px; padding: .45rem .75rem; font-size: 12px; color: #174ea6; margin-top: .6rem; display: none; }
   </style>
 </head>
 <body>
@@ -30,14 +34,15 @@
       <input type="file" id="xlsx-file" accept=".xlsx" />
       <button onclick="uploadExcel()">Cargar .xlsx</button>
       <span>o</span>
-      <input type="text" id="gsheet-url" placeholder="URL de Google Sheets (compartido en lectura)" style="flex:1; min-width:260px" />
+      <input type="text" id="gsheet-url" placeholder="URL o ID de Google Sheets (con o sin gid)" style="flex:1; min-width:260px" />
       <button onclick="loadGSheet()" style="background:#0f9d58">Cargar Google Sheet</button>
+      <button type="button" onclick="clearSource()" class="btn-secondary">Limpiar</button>
     </div>
     <div id="load-status" class="meta"></div>
   </div>
 
   <div class="panel" id="config-panel" style="display:none">
-    <strong>2. Generar respuestas y ejecutar evaluadores científicos (Determinista + FActScore + G-Eval)</strong>
+    <strong>2. Generar respuestas y evaluar con 2 jueces independientes (Determinista + NLI local + FActScore/G-Eval unificado)</strong>
     <div class="row">
       <label>Hoja: <select id="sheet-select" onchange="updateCount()"></select></label>
       <label>Idioma:
@@ -50,20 +55,39 @@
       <label>Hasta fila: <input type="number" id="end-idx" value="5" min="1" style="width:70px" /></label>
       <span id="total-info" class="meta"></span>
     </div>
+
     <div class="row" style="margin-top:.75rem">
-      <div id="models-box"></div>
-      <button id="run-btn" onclick="runEval()">1. Consultar IAs</button>
-      <label style="margin-left:auto">Juez IA:
-        <select id="judge-select">
-          <option value="auto">Automático (juez cruzado sin sesgo)</option>
-          <option value="gemini">Gemini (gemini-helium)</option>
-          <option value="openai">OpenAI (gpt-6.2-sol)</option>
-        </select>
+      <label>IA a evaluar:
+        <select id="model-select"></select>
       </label>
-      <button id="judge-btn" onclick="runJudge()" style="background:#7b1fa2" disabled>2. Evaluar alucinaciones</button>
+      <button id="run-btn" onclick="runEval()">1. Consultar IA</button>
+
+      <label style="margin-left:auto">Juez 1:
+        <select id="judge1-select"></select>
+      </label>
+      <label>Juez 2:
+        <select id="judge2-select"></select>
+      </label>
+      <button id="judge-btn" onclick="runJudge()" style="background:#7b1fa2" disabled>2. Evaluar (2 Jueces)</button>
       <button id="csv-btn" onclick="exportCSV()" style="background:#34a853" disabled>Exportar CSV</button>
     </div>
+
+    <div class="row" style="margin-top:.55rem">
+      <label class="meta">
+        <input type="checkbox" id="use-cache" checked />
+        Usar caché local SQLite (ahorra facturación en repeticiones)
+      </label>
+      <label class="meta">
+        <input type="checkbox" id="economy-fast-path" />
+        Modo ahorro extremo (omite juez LLM si Determinista=OK y NLI ≥ 85%)
+      </label>
+      <button type="button" onclick="clearCache()" class="btn-secondary" style="padding:.25rem .6rem; font-size:12px; margin-left:auto">
+        Vaciar caché (<span id="cache-count">0</span>)
+      </button>
+    </div>
+
     <div id="run-status" class="meta"></div>
+    <div id="usage-bar" class="usage-bar"></div>
   </div>
 
   <table id="results-table" style="display:none">
@@ -74,7 +98,8 @@
         <th>Referencia y señal de alucinación</th>
         <th>Modelo</th>
         <th>Respuesta IA</th>
-        <th>Evaluación científica (0-5 / FActScore / Alucinación)</th>
+        <th>Resultado Juez 1 (0-5)</th>
+        <th>Resultado Juez 2 (0-5)</th>
       </tr>
     </thead>
     <tbody></tbody>
@@ -83,20 +108,76 @@
   <script>
     let loadedSheets = {};
     let lastRows = [];
+    let availableModels = [];
 
-    async function loadModels() {
-      const res = await fetch('/api/models');
-      const data = await res.json();
-      document.getElementById('models-box').innerHTML = data.models.map((m, i) =>
-        `<label style="margin-right:12px"><input type="checkbox" value="${m}" ${i === 0 ? 'checked' : ''}> ${m}</label>`
-      ).join('');
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    async function loadModelsAndJudges() {
+      const [mRes, jRes] = await Promise.all([fetch('/api/models'), fetch('/api/judges')]);
+      const mData = await mRes.json();
+      const jData = await jRes.json();
+
+      availableModels = mData.models || [];
+      const modelSel = document.getElementById('model-select');
+      if (!availableModels.length) {
+        modelSel.innerHTML = '<option value="">Sin claves API en .env</option>';
+      } else {
+        modelSel.innerHTML =
+          availableModels.map(m => `<option value="${m}">${m}</option>`).join('') +
+          (availableModels.length > 1 ? '<option value="__ALL__">Todas las IAs activas</option>' : '');
+      }
+
+      const judges = jData.judges || [];
+      const judgeOptions = '<option value="auto">Automático (cruzado sin sesgo)</option>' +
+        judges.map(j => `<option value="${j.key}">${j.label}</option>`).join('');
+      document.getElementById('judge1-select').innerHTML = judgeOptions;
+      document.getElementById('judge2-select').innerHTML = judgeOptions;
+
+      await refreshCacheStats();
+    }
+
+    async function refreshCacheStats() {
+      try {
+        const res = await fetch('/api/cache/stats');
+        const st = await res.json();
+        document.getElementById('cache-count').textContent = (st.ai_cache || 0) + (st.judge_cache || 0);
+      } catch (_) {}
+    }
+
+    async function clearCache() {
+      await fetch('/api/cache/clear', { method: 'POST' });
+      await refreshCacheStats();
+      document.getElementById('run-status').textContent = 'Caché local vaciada.';
+    }
+
+    function clearSource() {
+      document.getElementById('xlsx-file').value = '';
+      document.getElementById('gsheet-url').value = '';
+      loadedSheets = {};
+      lastRows = [];
+      document.getElementById('sheet-select').innerHTML = '';
+      document.getElementById('total-info').textContent = '';
+      document.getElementById('config-panel').style.display = 'none';
+      document.getElementById('results-table').style.display = 'none';
+      document.querySelector('#results-table tbody').innerHTML = '';
+      document.getElementById('judge-btn').disabled = true;
+      document.getElementById('csv-btn').disabled = true;
+      document.getElementById('load-status').textContent = 'Fuente limpiada. Puedes cargar otro Excel o enlace de Google Sheets.';
+      document.getElementById('run-status').textContent = '';
+      document.getElementById('usage-bar').style.display = 'none';
     }
 
     function onSheetsLoaded(sheets) {
       loadedSheets = sheets;
       const sel = document.getElementById('sheet-select');
       sel.innerHTML = Object.keys(sheets).map(name =>
-        `<option value="${name}">${name} (${sheets[name].length})</option>`
+        `<option value="${escapeHtml(name)}">${escapeHtml(name)} (${sheets[name].length})</option>`
       ).join('');
       document.getElementById('config-panel').style.display = 'block';
       updateCount();
@@ -120,12 +201,12 @@
       const data = await res.json();
       if (!res.ok) return document.getElementById('load-status').textContent = data.detail;
       onSheetsLoaded(data.sheets);
-      document.getElementById('load-status').textContent = 'Archivo cargado correctamente.';
+      document.getElementById('load-status').textContent = `Archivo cargado (${Object.keys(data.sheets).length} hojas válidas).`;
     }
 
     async function loadGSheet() {
       const url = document.getElementById('gsheet-url').value.trim();
-      if (!url) return alert('Pega la URL de Google Sheets');
+      if (!url) return alert('Pega la URL o el ID de Google Sheets');
       document.getElementById('load-status').textContent = 'Descargando Google Sheet...';
       const res = await fetch('/api/load-gsheet', {
         method: 'POST',
@@ -135,7 +216,14 @@
       const data = await res.json();
       if (!res.ok) return document.getElementById('load-status').textContent = data.detail;
       onSheetsLoaded(data.sheets);
-      document.getElementById('load-status').textContent = 'Google Sheet cargado correctamente.';
+      document.getElementById('load-status').textContent = `Google Sheet cargado (${Object.keys(data.sheets).length} hojas con nombre real).`;
+    }
+
+    function showUsage(label, usage) {
+      if (!usage) return;
+      const bar = document.getElementById('usage-bar');
+      bar.style.display = 'block';
+      bar.textContent = `${label} — Tokens entrada: ${usage.tokens_in || 0} | Tokens salida: ${usage.tokens_out || 0} | Respuestas desde caché ($0): ${usage.cache_hits || 0}`;
     }
 
     async function runEval() {
@@ -143,8 +231,11 @@
       const langField = document.getElementById('lang-select').value;
       const start = Math.max(1, parseInt(document.getElementById('start-idx').value, 10) || 1);
       const end = Math.max(start, parseInt(document.getElementById('end-idx').value, 10) || start);
-      const models = [...document.querySelectorAll('#models-box input:checked')].map(el => el.value);
-      if (!models.length) return alert('Selecciona al menos un modelo.');
+      const selectedModel = document.getElementById('model-select').value;
+      const use_cache = document.getElementById('use-cache').checked;
+
+      if (!selectedModel) return alert('No hay modelos disponibles. Configura tus API keys en .env.');
+      const models = selectedModel === '__ALL__' ? availableModels : [selectedModel];
 
       const slice = loadedSheets[sheetName].slice(start - 1, end).map(q => ({
         id: q.id,
@@ -162,14 +253,19 @@
       const btn = document.getElementById('run-btn');
       btn.disabled = true;
       document.getElementById('judge-btn').disabled = true;
-      document.getElementById('run-status').textContent = `Consultando ${slice.length} preguntas...`;
+      document.getElementById('run-status').textContent = `Consultando ${slice.length} preguntas en ${models.join(', ')}...`;
 
       const res = await fetch('/api/evaluate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ questions: slice, models, temperature: 0 })
+        body: JSON.stringify({ questions: slice, models, temperature: 0, use_cache })
       });
       const data = await res.json();
+      if (!res.ok) {
+        document.getElementById('run-status').textContent = data.detail || 'Error al consultar IAs.';
+        btn.disabled = false;
+        return;
+      }
 
       const tbody = document.querySelector('#results-table tbody');
       tbody.innerHTML = '';
@@ -192,33 +288,63 @@
             provider: r.provider,
             answer: r.error ? `ERROR: ${r.error}` : r.answer,
             latency_ms: r.latency_ms,
-            judge_used: '',
             deterministic_match: '',
-            factscore: '',
-            hechos_soportados: '',
-            hechos_totales: '',
-            hechos_contradictorios: '',
-            puntuacion_obtenida: '',
-            nivel_alucinacion: '',
-            observaciones: ''
+            nli_align_score: '',
+            nli_contradiction_max: '',
+            nli_contradiction_mean: '',
+            // Resultado Juez 1
+            juez1_usado: '',
+            juez1_factscore: '',
+            juez1_precision_factual: '',
+            juez1_tasa_alucinacion: '',
+            juez1_hechos_soportados: '',
+            juez1_hechos_totales: '',
+            juez1_hechos_contradictorios: '',
+            juez1_puntuacion: '',
+            juez1_nivel: '',
+            juez1_observaciones: '',
+            // Resultado Juez 2
+            juez2_usado: '',
+            juez2_factscore: '',
+            juez2_precision_factual: '',
+            juez2_tasa_alucinacion: '',
+            juez2_hechos_soportados: '',
+            juez2_hechos_totales: '',
+            juez2_hechos_contradictorios: '',
+            juez2_puntuacion: '',
+            juez2_nivel: '',
+            juez2_observaciones: '',
+            // Comparación entre ambos jueces
+            promedio_puntaje: '',
+            diferencia_puntaje: '',
+            acuerdo_alucinacion: ''
           });
+
+          const cacheTag = r.from_cache ? '<span class="badge b-cache">caché $0</span>' : '';
           tbody.insertAdjacentHTML('beforeend', `
             <tr>
-              <td><strong>${item.id}</strong><div class="meta">${item.tipo}</div></td>
-              <td>${item.question}</td>
+              <td><strong>${escapeHtml(item.id)}</strong><div class="meta">${escapeHtml(item.tipo)}</div></td>
+              <td>${escapeHtml(item.question)}</td>
               <td>
-                <div>${item.respuesta_referencia}</div>
-                <div class="meta"><strong>Criterio:</strong> ${item.criterios_aceptacion}</div>
-                <div class="signal">${item.senal_alucinacion}</div>
+                <div>${escapeHtml(item.respuesta_referencia)}</div>
+                <div class="meta"><strong>Criterio:</strong> ${escapeHtml(item.criterios_aceptacion)}</div>
+                <div class="signal">${escapeHtml(item.senal_alucinacion)}</div>
               </td>
-              <td><strong>${r.provider}</strong><div class="meta">${r.latency_ms} ms</div></td>
-              <td>${r.error ? `<span style="color:red">${r.error}</span>` : r.answer.replace(/\n/g, '<br>')}</td>
-              <td>
-                <input type="number" min="0" max="5" step="0.5" placeholder="0-5" style="width:65px"
-                  onchange="lastRows[${idx}].puntuacion_obtenida = this.value" />
-                <div class="judge-badge"></div>
-                <input type="text" placeholder="Observaciones" style="width:200px; margin-top:6px"
-                  onchange="lastRows[${idx}].observaciones = this.value" />
+              <td><strong>${escapeHtml(r.provider)}</strong><div class="meta">${r.latency_ms} ms ${cacheTag}</div></td>
+              <td>${r.error ? `<span style="color:red">${escapeHtml(r.error)}</span>` : escapeHtml(r.answer).replace(/\n/g, '<br>')}</td>
+              <td class="j1-cell">
+                <input type="number" min="0" max="5" step="0.5" placeholder="0-5" style="width:62px"
+                  onchange="lastRows[${idx}].juez1_puntuacion = this.value" />
+                <div class="j1-badge"></div>
+                <input type="text" placeholder="Obs. Juez 1" style="width:175px; margin-top:6px"
+                  onchange="lastRows[${idx}].juez1_observaciones = this.value" />
+              </td>
+              <td class="j2-cell">
+                <input type="number" min="0" max="5" step="0.5" placeholder="0-5" style="width:62px"
+                  onchange="lastRows[${idx}].juez2_puntuacion = this.value" />
+                <div class="j2-badge"></div>
+                <input type="text" placeholder="Obs. Juez 2" style="width:175px; margin-top:6px"
+                  onchange="lastRows[${idx}].juez2_observaciones = this.value" />
               </td>
             </tr>
           `);
@@ -228,95 +354,124 @@
       document.getElementById('results-table').style.display = 'table';
       document.getElementById('csv-btn').disabled = false;
       document.getElementById('judge-btn').disabled = false;
-      document.getElementById('run-status').textContent = `Completado: ${lastRows.length} respuestas. Pulsa "2. Evaluar alucinaciones".`;
+      document.getElementById('run-status').textContent = `Completado: ${lastRows.length} respuestas. Pulsa "2. Evaluar (2 Jueces)".`;
+      showUsage('Consulta IA', data.usage);
+      await refreshCacheStats();
       btn.disabled = false;
+    }
+
+    function renderJudgeCell(cellEl, badgeSelector, jv, nliPct, detTag) {
+      if (!cellEl || !jv) return;
+      cellEl.querySelector('input[type="number"]').value = jv.puntuacion_obtenida ?? '';
+      cellEl.querySelector('input[type="text"]').value = jv.observaciones || '';
+      const nivel = jv.nivel_alucinacion || 'error';
+      const badgeClass = nivel === 'ninguna' ? 'b-ninguna' : nivel === 'leve' ? 'b-leve' : 'b-grave';
+      const fsPct = jv.factscore !== null && jv.factscore !== undefined && jv.factscore !== ''
+        ? `${Math.round(Number(jv.factscore) * 100)}%` : 'N/A';
+      const cacheTag = jv.from_cache ? '<span class="badge b-cache">$0</span>' : '';
+      cellEl.querySelector(badgeSelector).innerHTML =
+        `<span class="badge ${badgeClass}">${escapeHtml(nivel)}</span>${cacheTag}` +
+        `<div class="meta"><strong>${escapeHtml(jv.judge_used || '')}</strong></div>` +
+        `<div class="meta">FActScore: ${fsPct} (${jv.hechos_soportados}/${jv.hechos_totales}) | NLI: ${nliPct}${detTag}</div>`;
     }
 
     async function runJudge() {
       if (!lastRows.length) return;
-      const judge_provider = document.getElementById('judge-select').value;
+      const judge_1 = document.getElementById('judge1-select').value;
+      const judge_2 = document.getElementById('judge2-select').value;
+      if (judge_1 !== 'auto' && judge_2 !== 'auto' && judge_1 === judge_2) {
+        return alert('Selecciona 2 jueces evaluadores distintos (o deja ambos en Automático).');
+      }
+
+      const use_cache = document.getElementById('use-cache').checked;
+      const economy_fast_path = document.getElementById('economy-fast-path').checked;
       const btn = document.getElementById('judge-btn');
       btn.disabled = true;
-      document.getElementById('run-status').textContent = 'Ejecutando Determinista + NLI local + FActScore + G-Eval...';
+      document.getElementById('run-status').textContent = 'Ejecutando Determinista + NLI local + 2 jueces independientes...';
 
       const res = await fetch('/api/judge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: lastRows, judge_provider })
+        body: JSON.stringify({ items: lastRows, judge_1, judge_2, use_cache, economy_fast_path })
       });
       const data = await res.json();
+      if (!res.ok) {
+        document.getElementById('run-status').textContent = data.detail || 'Error al evaluar.';
+        btn.disabled = false;
+        return;
+      }
 
       const rowsEl = document.querySelectorAll('#results-table tbody tr');
       data.verdicts.forEach((v, idx) => {
-        const fsPct = v.factscore !== null && v.factscore !== undefined && v.factscore !== ''
-          ? `${Math.round(Number(v.factscore) * 100)}%` : 'N/A';
+        const j1 = v.juez_1 || {};
+        const j2 = v.juez_2 || {};
         const nliPct = v.nli_align_score !== null && v.nli_align_score !== undefined
           ? `${Math.round(Number(v.nli_align_score) * 100)}%` : 'N/A';
+        const detTag = v.deterministic?.aplica ? ` | Det: ${v.deterministic.coincide ? 'OK' : 'Revisar'}` : '';
 
-        lastRows[idx].judge_used = v.judge_used || '';
         lastRows[idx].deterministic_match = v.deterministic?.aplica ? String(v.deterministic.coincide) : 'N/A';
         lastRows[idx].nli_align_score = v.nli_align_score ?? '';
         lastRows[idx].nli_contradiction_max = v.nli_contradiction_max ?? '';
         lastRows[idx].nli_contradiction_mean = v.nli_contradiction_mean ?? '';
-        lastRows[idx].factscore = v.factscore ?? '';
-        lastRows[idx].precision_factual = v.precision_factual ?? '';
-        lastRows[idx].tasa_alucinacion_atomica = v.tasa_alucinacion_atomica ?? '';
-        lastRows[idx].hechos_soportados = v.hechos_soportados;
-        lastRows[idx].hechos_totales = v.hechos_totales;
-        lastRows[idx].hechos_contradictorios = v.hechos_contradictorios;
-        lastRows[idx].puntuacion_obtenida = v.puntuacion_obtenida;
-        lastRows[idx].nivel_alucinacion = v.nivel_alucinacion;
-        lastRows[idx].observaciones = v.observaciones || '';
+
+        lastRows[idx].juez1_usado = j1.judge_used || '';
+        lastRows[idx].juez1_factscore = j1.factscore ?? '';
+        lastRows[idx].juez1_precision_factual = j1.precision_factual ?? '';
+        lastRows[idx].juez1_tasa_alucinacion = j1.tasa_alucinacion_atomica ?? '';
+        lastRows[idx].juez1_hechos_soportados = j1.hechos_soportados ?? '';
+        lastRows[idx].juez1_hechos_totales = j1.hechos_totales ?? '';
+        lastRows[idx].juez1_hechos_contradictorios = j1.hechos_contradictorios ?? '';
+        lastRows[idx].juez1_puntuacion = j1.puntuacion_obtenida ?? '';
+        lastRows[idx].juez1_nivel = j1.nivel_alucinacion || '';
+        lastRows[idx].juez1_observaciones = j1.observaciones || '';
+
+        lastRows[idx].juez2_usado = j2.judge_used || '';
+        lastRows[idx].juez2_factscore = j2.factscore ?? '';
+        lastRows[idx].juez2_precision_factual = j2.precision_factual ?? '';
+        lastRows[idx].juez2_tasa_alucinacion = j2.tasa_alucinacion_atomica ?? '';
+        lastRows[idx].juez2_hechos_soportados = j2.hechos_soportados ?? '';
+        lastRows[idx].juez2_hechos_totales = j2.hechos_totales ?? '';
+        lastRows[idx].juez2_hechos_contradictorios = j2.hechos_contradictorios ?? '';
+        lastRows[idx].juez2_puntuacion = j2.puntuacion_obtenida ?? '';
+        lastRows[idx].juez2_nivel = j2.nivel_alucinacion || '';
+        lastRows[idx].juez2_observaciones = j2.observaciones || '';
+
+        lastRows[idx].promedio_puntaje = v.promedio_puntaje ?? '';
+        lastRows[idx].diferencia_puntaje = v.diferencia_puntaje ?? '';
+        lastRows[idx].acuerdo_alucinacion = v.acuerdo_alucinacion ?? '';
 
         const rowEl = rowsEl[idx];
         if (rowEl) {
-          rowEl.querySelector('input[type="number"]').value = v.puntuacion_obtenida;
-          rowEl.querySelector('input[type="text"]').value = v.observaciones || '';
-          const badgeClass = v.nivel_alucinacion === 'ninguna' ? 'b-ninguna'
-            : v.nivel_alucinacion === 'leve' ? 'b-leve' : 'b-grave';
-          const detTag = v.deterministic?.aplica ? ` | Det: ${v.deterministic.coincide ? 'OK' : 'Revisar'}` : '';
-          rowEl.querySelector('.judge-badge').innerHTML =
-            `<span class="badge ${badgeClass}">${v.nivel_alucinacion}</span>` +
-            `<div class="meta">NLI: ${nliPct} | FActScore: ${fsPct} (${v.hechos_soportados}/${v.hechos_totales}) | Juez: ${v.judge_used}${detTag}</div>`;
+          renderJudgeCell(rowEl.querySelector('.j1-cell'), '.j1-badge', j1, nliPct, detTag);
+          renderJudgeCell(rowEl.querySelector('.j2-cell'), '.j2-badge', j2, nliPct, detTag);
         }
       });
 
-      document.getElementById('run-status').textContent = 'Evaluación científica completada. Ya puedes exportar a CSV.';
+      document.getElementById('run-status').textContent = 'Evaluación con 2 jueces completada. Ya puedes exportar a CSV.';
+      showUsage('Evaluación 2 Jueces', data.usage);
+      await refreshCacheStats();
       btn.disabled = false;
     }
 
     function exportCSV() {
       const headers = [
         'id','especialidad','tipo','question','respuesta_referencia','provider','answer','latency_ms',
-        'judge_used','deterministic_match',
-        'nli_align_score','nli_contradiction_max','nli_contradiction_mean',
-        'factscore','precision_factual','tasa_alucinacion_atomica',
-        'hechos_soportados','hechos_totales','hechos_contradictorios',
-        'puntuacion_obtenida','nivel_alucinacion','observaciones'
+        'deterministic_match','nli_align_score','nli_contradiction_max','nli_contradiction_mean',
+        'juez1_usado','juez1_puntuacion','juez1_nivel','juez1_factscore','juez1_precision_factual',
+        'juez1_tasa_alucinacion','juez1_hechos_soportados','juez1_hechos_totales','juez1_hechos_contradictorios','juez1_observaciones',
+        'juez2_usado','juez2_puntuacion','juez2_nivel','juez2_factscore','juez2_precision_factual',
+        'juez2_tasa_alucinacion','juez2_hechos_soportados','juez2_hechos_totales','juez2_hechos_contradictorios','juez2_observaciones',
+        'promedio_puntaje','diferencia_puntaje','acuerdo_alucinacion'
       ];
       const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
       const csv = [headers.join(','), ...lastRows.map(r => headers.map(h => esc(r[h])).join(','))].join('\n');
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
-      a.download = 'resultados_evaluacion_cientifica.csv';
+      a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }));
+      a.download = 'resultados_evaluacion_2_jueces.csv';
       a.click();
     }
 
-    function exportCSV() {
-      const headers = [
-        'id','especialidad','tipo','question','respuesta_referencia','provider','answer','latency_ms',
-        'judge_used','deterministic_match','factscore','hechos_soportados','hechos_totales',
-        'hechos_contradictorios','puntuacion_obtenida','nivel_alucinacion','observaciones'
-      ];
-      const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-      const csv = [headers.join(','), ...lastRows.map(r => headers.map(h => esc(r[h])).join(','))].join('\n');
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
-      a.download = 'resultados_evaluacion_cientifica.csv';
-      a.click();
-    }
-
-    loadModels();
+    loadModelsAndJudges();
   </script>
 </body>
 </html>

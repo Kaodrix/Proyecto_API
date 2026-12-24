@@ -34,7 +34,7 @@ Responde SOLO con JSON válido:
   ]
 }}"""
 
-    res = await call_judge_json(prompt, judge_provider)
+    res, _ = await call_judge_json(prompt, judge_provider)
     es_abstencion = bool(res.get("es_abstencion", False))
     hechos = res.get("hechos_atomicos", [])
 
@@ -58,7 +58,6 @@ Responde SOLO con JSON válido:
     no_sup = sum(1 for h in hechos if h.get("estado") == "no_soportado")
     contra = sum(1 for h in hechos if h.get("estado") == "contradictorio")
 
-    # Fórmula FActScore estricta (Min et al., EMNLP 2023)
     fs_strict = sup / tot
     if gamma and tot < gamma:
         fs_strict *= math.exp(1 - (gamma / tot))

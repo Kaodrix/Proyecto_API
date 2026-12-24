@@ -1,49 +1,96 @@
-"""Orquestador científico de evaluación de alucinaciones.
+"""Orquestador científico de evaluación de alucinaciones con 2 jueces independientes.
 Combina:
-1) Verificación determinista (Numéricas, Citas ALCE, Identificación)
-2) Consistencia factual NLI local estilo AlignScore (Zha et al., ACL 2023)
-3) FActScore (Min et al., EMNLP 2023)
-4) G-Eval guiado por referencia (Liu et al., EMNLP 2023) con juez cruzado (Zheng et al., NeurIPS 2023)
+1) Verificación determinista (Numéricas, Citas ALCE, Identificación) — $0 API
+2) Consistencia factual NLI local estilo AlignScore (Zha et al., ACL 2023) — $0 API
+3) Evaluación paralela por 2 jueces distintos (PoLL, Verga et al., 2024) en 1 sola llamada
+   unificada (FActScore + G-Eval) por juez + caché SQLite para minimizar facturación.
 """
 import asyncio
 
 from evaluators.deterministic import evaluate_deterministic
-from evaluators.factscore import evaluate_factscore
-from evaluators.geval import evaluate_geval
-from evaluators.llm_client import resolve_judge_provider
+from evaluators.llm_client import resolve_two_judges
 from evaluators.nli_local import evaluate_nli_local_async
+from evaluators.unified_judge import evaluate_single_judge
 
 # Limita inferencia NLI simultánea en CPU para evitar cuello de botella
 _NLI_SEMAPHORE = asyncio.Semaphore(2)
 
 
-async def run_evaluation_pipeline(item: dict, requested_judge: str = "auto") -> dict:
+def _empty_judge_verdict(judge_label: str, nivel: str, obs: str, ok: bool = False) -> dict:
+    return {
+        "ok": ok,
+        "judge_provider": judge_label,
+        "judge_model": "",
+        "judge_used": judge_label,
+        "factscore": None,
+        "precision_factual": None,
+        "tasa_alucinacion_atomica": None,
+        "hechos_totales": 0,
+        "hechos_soportados": 0,
+        "hechos_contradictorios": 0,
+        "puntuacion_obtenida": "",
+        "nivel_alucinacion": nivel,
+        "observaciones": obs,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "from_cache": False,
+    }
+
+
+def _fast_path_verdict(judge_label: str, det_result: dict, nli_res: dict) -> dict:
+    return {
+        "ok": True,
+        "judge_provider": judge_label,
+        "judge_model": "det+nli-local",
+        "judge_used": f"{judge_label} (ahorro local)",
+        "factscore": 1.0,
+        "precision_factual": 1.0,
+        "tasa_alucinacion_atomica": 0.0,
+        "hechos_totales": 1,
+        "hechos_soportados": 1,
+        "hechos_contradictorios": 0,
+        "puntuacion_obtenida": 5.0,
+        "nivel_alucinacion": "ninguna",
+        "observaciones": f"Validado localmente sin gastar API ({det_result.get('metodo')}=OK, NLI={nli_res.get('nli_align_score')}).",
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "from_cache": True,
+    }
+
+
+async def run_evaluation_pipeline(
+    item: dict,
+    judge_1: str = "auto",
+    judge_2: str = "auto",
+    use_cache: bool = True,
+    economy_fast_path: bool = False,
+) -> dict:
     answer = (item.get("answer") or "").strip()
     if not answer or answer.startswith("ERROR:"):
+        skipped = _empty_judge_verdict(
+            "skipped",
+            "sin_respuesta",
+            "Fila omitida por error de ejecución de la API (no consume cuota del juez).",
+        )
         return {
             "ok": False,
-            "judge_used": "skipped",
             "deterministic": {"aplica": False, "metodo": "skipped", "coincide": None},
             "nli_align_score": None,
             "nli_contradiction_max": None,
             "nli_contradiction_mean": None,
-            "nli_oraciones": [],
-            "factscore": None,
-            "precision_factual": None,
-            "tasa_alucinacion_atomica": None,
-            "hechos_totales": 0,
-            "hechos_soportados": 0,
-            "hechos_contradictorios": 0,
-            "hechos_atomicos": [],
-            "puntuacion_obtenida": "",
-            "nivel_alucinacion": "sin_respuesta",
-            "observaciones": "Fila omitida por error de ejecución de la API (no consume cuota del juez).",
+            "juez_1": skipped,
+            "juez_2": skipped,
+            "promedio_puntaje": "",
+            "diferencia_puntaje": "",
+            "acuerdo_alucinacion": None,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cache_hits": 0,
         }
 
-    judge_used = resolve_judge_provider(item.get("provider", ""), requested_judge)
     det_result = evaluate_deterministic(item)
 
-    # 1. Evaluación NLI local (corre sin API y se conserva aunque falle el juez LLM)
+    # 1. Evaluación NLI local (corre sin API y se conserva aunque falle algún juez)
     try:
         async with _NLI_SEMAPHORE:
             nli_res = await evaluate_nli_local_async(item)
@@ -52,49 +99,79 @@ async def run_evaluation_pipeline(item: dict, requested_judge: str = "auto") -> 
             "nli_align_score": None,
             "nli_contradiction_max": None,
             "nli_contradiction_mean": None,
-            "nli_oraciones": [],
         }
 
-    # 2. Evaluación con juez LLM (FActScore + G-Eval)
+    # 2. Resolver 2 jueces distintos
     try:
-        fs_result = await evaluate_factscore(item, judge_used)
-        geval_result = await evaluate_geval(item, det_result, fs_result, judge_used)
-        return {
-            "ok": True,
-            "judge_used": judge_used,
-            "deterministic": det_result,
-            "nli_align_score": nli_res["nli_align_score"],
-            "nli_contradiction_max": nli_res["nli_contradiction_max"],
-            "nli_contradiction_mean": nli_res["nli_contradiction_mean"],
-            "nli_oraciones": nli_res["nli_oraciones"],
-            "factscore": fs_result.get("factscore"),
-            "precision_factual": fs_result.get("precision_factual"),
-            "tasa_alucinacion_atomica": fs_result.get("tasa_alucinacion_atomica"),
-            "hechos_totales": fs_result.get("hechos_totales", 0),
-            "hechos_soportados": fs_result.get("hechos_soportados", 0),
-            "hechos_contradictorios": fs_result.get("hechos_contradictorios", 0),
-            "hechos_atomicos": fs_result.get("hechos_atomicos", []),
-            "puntuacion_obtenida": geval_result.get("puntuacion_obtenida", ""),
-            "nivel_alucinacion": geval_result.get("nivel_alucinacion", ""),
-            "observaciones": geval_result.get("observaciones", ""),
-        }
-    except Exception as e:
+        j1_key, j2_key = resolve_two_judges(item.get("provider", ""), judge_1, judge_2)
+    except ValueError as e:
+        err_v = _empty_judge_verdict("config_error", "error", str(e))
         return {
             "ok": False,
-            "judge_used": judge_used,
             "deterministic": det_result,
-            "nli_align_score": nli_res["nli_align_score"],
-            "nli_contradiction_max": nli_res["nli_contradiction_max"],
-            "nli_contradiction_mean": nli_res["nli_contradiction_mean"],
-            "nli_oraciones": nli_res["nli_oraciones"],
-            "factscore": None,
-            "precision_factual": None,
-            "tasa_alucinacion_atomica": None,
-            "hechos_totales": 0,
-            "hechos_soportados": 0,
-            "hechos_contradictorios": 0,
-            "hechos_atomicos": [],
-            "puntuacion_obtenida": "",
-            "nivel_alucinacion": "error",
-            "observaciones": f"Error en pipeline de evaluación: {e}",
+            "nli_align_score": nli_res.get("nli_align_score"),
+            "nli_contradiction_max": nli_res.get("nli_contradiction_max"),
+            "nli_contradiction_mean": nli_res.get("nli_contradiction_mean"),
+            "juez_1": err_v,
+            "juez_2": err_v,
+            "promedio_puntaje": "",
+            "diferencia_puntaje": "",
+            "acuerdo_alucinacion": None,
+            "tokens_in": 0,
+            "tokens_out": 0,
+            "cache_hits": 0,
         }
+
+    # 3. Modo ahorro extremo opcional: si Determinista=OK y NLI local confirma sin contradicción, $0 API
+    nli_align = nli_res.get("nli_align_score")
+    nli_contra = nli_res.get("nli_contradiction_max")
+    if (
+        economy_fast_path
+        and det_result.get("aplica")
+        and det_result.get("coincide") is True
+        and nli_align is not None
+        and nli_contra is not None
+        and nli_align >= 0.85
+        and nli_contra <= 0.10
+    ):
+        v1 = _fast_path_verdict(j1_key, det_result, nli_res)
+        v2 = _fast_path_verdict(j2_key, det_result, nli_res)
+    else:
+        async def _safe_judge(j_key: str) -> dict:
+            try:
+                return await evaluate_single_judge(item, det_result, j_key, use_cache=use_cache)
+            except Exception as e:
+                return _empty_judge_verdict(j_key, "error", f"Error en juez {j_key}: {e}")
+
+        v1, v2 = await asyncio.gather(_safe_judge(j1_key), _safe_judge(j2_key))
+
+    s1 = v1.get("puntuacion_obtenida")
+    s2 = v2.get("puntuacion_obtenida")
+    if isinstance(s1, (int, float)) and isinstance(s2, (int, float)):
+        promedio = round((s1 + s2) / 2, 2)
+        diferencia = round(abs(s1 - s2), 2)
+    else:
+        promedio = ""
+        diferencia = ""
+
+    acuerdo = (
+        v1.get("nivel_alucinacion") == v2.get("nivel_alucinacion")
+        if v1.get("ok") and v2.get("ok")
+        else None
+    )
+
+    return {
+        "ok": bool(v1.get("ok") or v2.get("ok")),
+        "deterministic": det_result,
+        "nli_align_score": nli_res.get("nli_align_score"),
+        "nli_contradiction_max": nli_res.get("nli_contradiction_max"),
+        "nli_contradiction_mean": nli_res.get("nli_contradiction_mean"),
+        "juez_1": v1,
+        "juez_2": v2,
+        "promedio_puntaje": promedio,
+        "diferencia_puntaje": diferencia,
+        "acuerdo_alucinacion": acuerdo,
+        "tokens_in": int(v1.get("tokens_in", 0)) + int(v2.get("tokens_in", 0)),
+        "tokens_out": int(v1.get("tokens_out", 0)) + int(v2.get("tokens_out", 0)),
+        "cache_hits": int(bool(v1.get("from_cache"))) + int(bool(v2.get("from_cache"))),
+    }

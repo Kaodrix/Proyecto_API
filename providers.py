@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from dotenv import load_dotenv
@@ -7,15 +8,16 @@ from google import genai
 from google.genai import types
 from openai import AsyncOpenAI
 
+from evaluators.cache import get_cached, make_cache_key, set_cached
+
 load_dotenv()
 
-import re
+MAX_ANSWER_TOKENS = int(os.getenv("MAX_ANSWER_TOKENS", "350"))
 
 PLAIN_TEXT_INSTRUCTION = (
-    "Responde únicamente en texto plano estándar. "
-    "No uses notación LaTeX (como \\(...\\), \\[...\\], \\mathbf, \\,) ni formato Markdown "
-    "(sin asteriscos, encabezados ni bloques de código). "
-    "Escribe fórmulas y números de forma simple y legible (ejemplo: n^2 = 10000, O(n^2))."
+    "Responde de forma precisa, concisa y únicamente en texto plano estándar. "
+    "No uses LaTeX (\\(...\\), \\[...\\], \\mathbf) ni Markdown (sin asteriscos, encabezados ni bloques de código). "
+    "Escribe fórmulas y números de forma simple (ej.: n^2 = 10000, O(n^2))."
 )
 
 
@@ -23,15 +25,14 @@ def clean_plain_text(text: str) -> str:
     if not text:
         return ""
     s = text
-    # Quitar comandos LaTeX comunes conservando su contenido
     s = re.sub(r"\\(?:mathbf|mathrm|text|textit|textbf)\{([^}]*)\}", r"\1", s)
     s = s.replace(r"\,", " ").replace(r"\times", "x").replace(r"\cdot", "*")
     s = re.sub(r"\\[\(\)\[\]]", "", s)
-    # Quitar negritas/cursivas/encabezados Markdown
     s = re.sub(r"\*\*(.*?)\*\*", r"\1", s)
     s = re.sub(r"`([^`]*)`", r"\1", s)
     s = re.sub(r"(?m)^#{1,6}\s+", "", s)
     return re.sub(r"[ \t]{2,}", " ", s).strip()
+
 
 async def retry_on_rate_limit(coro_factory, max_retries: int = 5):
     for attempt in range(max_retries):
@@ -39,29 +40,41 @@ async def retry_on_rate_limit(coro_factory, max_retries: int = 5):
             return await coro_factory()
         except Exception as e:
             msg = str(e)
-            is_rate_limit = "429" in msg or "rate limit" in msg.lower() or "RESOURCE_EXHAUSTED" in msg
+            is_rate_limit = (
+                "429" in msg
+                or "rate limit" in msg.lower()
+                or "resource_exhausted" in msg.lower()
+                or "503" in msg
+            )
             if not is_rate_limit or attempt == max_retries - 1:
                 raise
             match = re.search(r"try again in ([\d.]+)s", msg, re.IGNORECASE)
-            wait_sec = (float(match.group(1)) + 0.5) if match else (6.0 * (attempt + 1))
+            wait_sec = (float(match.group(1)) + 0.5) if match else (5.0 * (attempt + 1))
             await asyncio.sleep(wait_sec)
 
 
 class AIProvider(ABC):
     name: str
+    model: str
 
     @abstractmethod
-    async def ask(self, question: str, temperature: float = 0.0) -> dict:
+    async def ask(self, question: str, temperature: float = 0.0, use_cache: bool = True) -> dict:
         pass
 
 
 class GeminiProvider(AIProvider):
-    def __init__(self, model: str = "gemini-helium"):
+    def __init__(self, model: str = "gemini-3.5-flash-lite"):
         self.name = f"gemini:{model}"
         self.model = model
         self.client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
-    async def ask(self, question: str, temperature: float = 0.0) -> dict:
+    async def ask(self, question: str, temperature: float = 0.0, use_cache: bool = True) -> dict:
+        cache_key = make_cache_key("v2", self.name, question.strip(), temperature, MAX_ANSWER_TOKENS)
+        if use_cache:
+            cached = get_cached("ai_cache", cache_key)
+            if cached:
+                return {**cached, "from_cache": True, "latency_ms": 0}
+
         start = time.perf_counter()
         try:
             response = await retry_on_rate_limit(
@@ -69,20 +82,37 @@ class GeminiProvider(AIProvider):
                     self.client.models.generate_content,
                     model=self.model,
                     contents=question,
-                    config=types.GenerateContentConfig(temperature=temperature),
+                    config=types.GenerateContentConfig(
+                        system_instruction=PLAIN_TEXT_INSTRUCTION,
+                        temperature=temperature,
+                        max_output_tokens=MAX_ANSWER_TOKENS,
+                    ),
                 )
             )
-            return {
+            usage = getattr(response, "usage_metadata", None)
+            tokens_in = int(getattr(usage, "prompt_token_count", 0) or 0)
+            tokens_out = int(getattr(usage, "candidates_token_count", 0) or 0)
+            answer = clean_plain_text(response.text or "")
+            result = {
                 "provider": self.name,
-                "answer": response.text or "",
+                "answer": answer,
                 "latency_ms": round((time.perf_counter() - start) * 1000),
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "from_cache": False,
                 "error": None,
             }
+            if use_cache and answer:
+                set_cached("ai_cache", cache_key, result)
+            return result
         except Exception as e:
             return {
                 "provider": self.name,
                 "answer": "",
                 "latency_ms": round((time.perf_counter() - start) * 1000),
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "from_cache": False,
                 "error": str(e),
             }
 
@@ -101,7 +131,13 @@ class OpenAICompatibleProvider(AIProvider):
         self.supports_temperature = supports_temperature
         self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
 
-    async def ask(self, question: str, temperature: float = 0.0) -> dict:
+    async def ask(self, question: str, temperature: float = 0.0, use_cache: bool = True) -> dict:
+        cache_key = make_cache_key("v2", self.name, question.strip(), temperature, MAX_ANSWER_TOKENS)
+        if use_cache:
+            cached = get_cached("ai_cache", cache_key)
+            if cached:
+                return {**cached, "from_cache": True, "latency_ms": 0}
+
         start = time.perf_counter()
         try:
             params = {
@@ -111,47 +147,62 @@ class OpenAICompatibleProvider(AIProvider):
                     {"role": "user", "content": question},
                 ],
             }
-            
             if self.supports_temperature:
                 params["temperature"] = temperature
+                params["max_tokens"] = MAX_ANSWER_TOKENS
+            else:
+                params["max_completion_tokens"] = MAX_ANSWER_TOKENS
 
             response = await retry_on_rate_limit(
                 lambda: self.client.chat.completions.create(**params)
             )
-
-            answer = response.choices[0].message.content or ""
-            return {
+            usage = getattr(response, "usage", None)
+            tokens_in = int(getattr(usage, "prompt_tokens", 0) or 0)
+            tokens_out = int(getattr(usage, "completion_tokens", 0) or 0)
+            answer = clean_plain_text(response.choices[0].message.content or "")
+            result = {
                 "provider": self.name,
                 "answer": answer,
                 "latency_ms": round((time.perf_counter() - start) * 1000),
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "from_cache": False,
                 "error": None,
             }
+            if use_cache and answer:
+                set_cached("ai_cache", cache_key, result)
+            return result
         except Exception as e:
             return {
                 "provider": self.name,
                 "answer": "",
                 "latency_ms": round((time.perf_counter() - start) * 1000),
+                "tokens_in": 0,
+                "tokens_out": 0,
+                "from_cache": False,
                 "error": str(e),
             }
+
 
 # Registro dinámico: solo activa los proveedores cuya clave esté en .env
 PROVIDERS: dict[str, AIProvider] = {}
 
 if os.getenv("GEMINI_API_KEY"):
-    PROVIDERS["gemini-basico"] = GeminiProvider("gemini-3.5-flash-lite")
+    PROVIDERS["gemini-basico"] = GeminiProvider(
+        os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    )
 
 if os.getenv("OPENAI_API_KEY"):
     PROVIDERS["openai-basico"] = OpenAICompatibleProvider(
-        model="gpt-6-luna",
+        model=os.getenv("OPENAI_MODEL", "gpt-6-luna"),
         api_key=os.getenv("OPENAI_API_KEY"),
         prefix="openai",
         supports_temperature=False,
     )
 
-# Listos para cuando agregues sus claves al .env:
 if os.getenv("DEEPSEEK_API_KEY"):
     PROVIDERS["deepseek-basico"] = OpenAICompatibleProvider(
-        model="deepseek-flash",
+        model=os.getenv("DEEPSEEK_MODEL", "deepseek-flash"),
         api_key=os.getenv("DEEPSEEK_API_KEY"),
         prefix="deepseek",
         base_url="https://api.deepseek.com",
@@ -159,7 +210,7 @@ if os.getenv("DEEPSEEK_API_KEY"):
 
 if os.getenv("XAI_API_KEY"):
     PROVIDERS["grok-basico"] = OpenAICompatibleProvider(
-        model="grok-4-1-fast",
+        model=os.getenv("GROK_MODEL", "grok-4-1-fast"),
         api_key=os.getenv("XAI_API_KEY"),
         prefix="grok",
         base_url="https://api.x.ai/v1",

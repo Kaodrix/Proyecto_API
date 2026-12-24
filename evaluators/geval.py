@@ -82,7 +82,7 @@ Responde SOLO con JSON válido:
 }}
 (Usa exactamente 0.0 = no cumple, 0.5 = parcial, 1.0 = completo para cobertura_referencia y cumple_criterios)."""
 
-    checks = await call_judge_json(prompt, judge_provider)
+    checks, _ = await call_judge_json(prompt, judge_provider)
     score, nivel = compute_score_and_level(checks, det_result, fs_result)
     return {
         "puntuacion_obtenida": score,
