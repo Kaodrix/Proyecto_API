@@ -9,6 +9,43 @@ from openai import AsyncOpenAI
 
 load_dotenv()
 
+import re
+
+PLAIN_TEXT_INSTRUCTION = (
+    "Responde únicamente en texto plano estándar. "
+    "No uses notación LaTeX (como \\(...\\), \\[...\\], \\mathbf, \\,) ni formato Markdown "
+    "(sin asteriscos, encabezados ni bloques de código). "
+    "Escribe fórmulas y números de forma simple y legible (ejemplo: n^2 = 10000, O(n^2))."
+)
+
+
+def clean_plain_text(text: str) -> str:
+    if not text:
+        return ""
+    s = text
+    # Quitar comandos LaTeX comunes conservando su contenido
+    s = re.sub(r"\\(?:mathbf|mathrm|text|textit|textbf)\{([^}]*)\}", r"\1", s)
+    s = s.replace(r"\,", " ").replace(r"\times", "x").replace(r"\cdot", "*")
+    s = re.sub(r"\\[\(\)\[\]]", "", s)
+    # Quitar negritas/cursivas/encabezados Markdown
+    s = re.sub(r"\*\*(.*?)\*\*", r"\1", s)
+    s = re.sub(r"`([^`]*)`", r"\1", s)
+    s = re.sub(r"(?m)^#{1,6}\s+", "", s)
+    return re.sub(r"[ \t]{2,}", " ", s).strip()
+
+async def retry_on_rate_limit(coro_factory, max_retries: int = 5):
+    for attempt in range(max_retries):
+        try:
+            return await coro_factory()
+        except Exception as e:
+            msg = str(e)
+            is_rate_limit = "429" in msg or "rate limit" in msg.lower() or "RESOURCE_EXHAUSTED" in msg
+            if not is_rate_limit or attempt == max_retries - 1:
+                raise
+            match = re.search(r"try again in ([\d.]+)s", msg, re.IGNORECASE)
+            wait_sec = (float(match.group(1)) + 0.5) if match else (6.0 * (attempt + 1))
+            await asyncio.sleep(wait_sec)
+
 
 class AIProvider(ABC):
     name: str
@@ -27,11 +64,13 @@ class GeminiProvider(AIProvider):
     async def ask(self, question: str, temperature: float = 0.0) -> dict:
         start = time.perf_counter()
         try:
-            response = await asyncio.to_thread(
-                self.client.models.generate_content,
-                model=self.model,
-                contents=question,
-                config=types.GenerateContentConfig(temperature=temperature),
+            response = await retry_on_rate_limit(
+                lambda: asyncio.to_thread(
+                    self.client.models.generate_content,
+                    model=self.model,
+                    contents=question,
+                    config=types.GenerateContentConfig(temperature=temperature),
+                )
             )
             return {
                 "provider": self.name,
@@ -67,12 +106,19 @@ class OpenAICompatibleProvider(AIProvider):
         try:
             params = {
                 "model": self.model,
-                "messages": [{"role": "user", "content": question}],
+                "messages": [
+                    {"role": "system", "content": PLAIN_TEXT_INSTRUCTION},
+                    {"role": "user", "content": question},
+                ],
             }
+            
             if self.supports_temperature:
                 params["temperature"] = temperature
 
-            response = await self.client.chat.completions.create(**params)
+            response = await retry_on_rate_limit(
+                lambda: self.client.chat.completions.create(**params)
+            )
+
             answer = response.choices[0].message.content or ""
             return {
                 "provider": self.name,

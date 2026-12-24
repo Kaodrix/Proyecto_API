@@ -1,4 +1,32 @@
+# Secretos y entorno virtual
 .env
+.env.*
 .venv/
+venv/
+
+# Cachés de Python
 __pycache__/
 *.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Resultados exportados y bases de datos locales
+resultados_*.csv
+resultados_*.xlsx
+*.db
+*.sqlite
+*.sqlite3
+
+# Cachés o pesos de modelos si alguna vez se guardan dentro del proyecto
+.cache/
+hf_cache/
+*.bin
+*.pt
+*.safetensors
+
+# Editor y sistema operativo
+.vscode/
+*.log
+Thumbs.db
+.DS_Store
