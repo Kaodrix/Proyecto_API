@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Evaluador de Alucinaciones — Benchmark</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 1200px; margin: 1.5rem auto; padding: 0 1rem; }
+    .panel { background: #f8f9fa; border: 1px solid #e0e0e0; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+    .row { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; margin-top: .5rem; }
+    input[type="text"], input[type="number"], select { padding: .45rem .6rem; border: 1px solid #ccc; border-radius: 6px; }
+    button { padding: .5rem 1rem; cursor: pointer; background: #1a73e8; color: #fff; border: 0; border-radius: 6px; }
+    button:disabled { opacity: .5; }
+    table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 13px; }
+    th, td { border: 1px solid #ddd; padding: .6rem; vertical-align: top; text-align: left; }
+    th { background: #f1f3f4; }
+    .meta { color: #555; font-size: 12px; margin-top: 4px; }
+    .signal { color: #b00020; font-size: 12px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <h1>Evaluador de Alucinaciones — Benchmark</h1>
+
+  <div class="panel">
+    <strong>1. Cargar banco de preguntas</strong>
+    <div class="row">
+      <input type="file" id="xlsx-file" accept=".xlsx" />
+      <button onclick="uploadExcel()">Cargar .xlsx</button>
+      <span>o</span>
+      <input type="text" id="gsheet-url" placeholder="URL de Google Sheets (compartido en lectura)" style="flex:1; min-width:260px" />
+      <button onclick="loadGSheet()" style="background:#0f9d58">Cargar Google Sheet</button>
+    </div>
+    <div id="load-status" class="meta"></div>
+  </div>
+
+  <div class="panel" id="config-panel" style="display:none">
+    <strong>2. Configurar corrida de prueba</strong>
+    <div class="row">
+      <label>Hoja: <select id="sheet-select" onchange="updateCount()"></select></label>
+      <label>Idioma:
+        <select id="lang-select">
+          <option value="enunciado_es">Español (ES)</option>
+          <option value="question_en">Inglés (EN)</option>
+        </select>
+      </label>
+      <label>Desde fila: <input type="number" id="start-idx" value="1" min="1" style="width:70px" /></label>
+      <label>Hasta fila: <input type="number" id="end-idx" value="5" min="1" style="width:70px" /></label>
+      <span id="total-info" class="meta"></span>
+    </div>
+    <div class="row" style="margin-top:.75rem">
+      <div id="models-box"></div>
+      <button id="run-btn" onclick="runEval()">Evaluar rango</button>
+      <button id="csv-btn" onclick="exportCSV()" style="background:#34a853" disabled>Exportar CSV</button>
+    </div>
+    <div id="run-status" class="meta"></div>
+  </div>
+
+  <table id="results-table" style="display:none">
+    <thead>
+      <tr>
+        <th>ID / Tipo</th>
+        <th>Pregunta</th>
+        <th>Referencia y señal de alucinación</th>
+        <th>Modelo</th>
+        <th>Respuesta IA</th>
+        <th>Nota (0-5) y observaciones</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <script>
+    let loadedSheets = {};
+    let lastRows = [];
+
+    async function loadModels() {
+      const res = await fetch('/api/models');
+      const data = await res.json();
+      document.getElementById('models-box').innerHTML = data.models.map((m, i) =>
+        `<label style="margin-right:12px"><input type="checkbox" value="${m}" ${i === 0 ? 'checked' : ''}> ${m}</label>`
+      ).join('');
+    }
+
+    function onSheetsLoaded(sheets) {
+      loadedSheets = sheets;
+      const sel = document.getElementById('sheet-select');
+      sel.innerHTML = Object.keys(sheets).map(name =>
+        `<option value="${name}">${name} (${sheets[name].length})</option>`
+      ).join('');
+      document.getElementById('config-panel').style.display = 'block';
+      updateCount();
+    }
+
+    function updateCount() {
+      const name = document.getElementById('sheet-select').value;
+      const total = loadedSheets[name]?.length || 0;
+      document.getElementById('total-info').textContent = `Total en hoja: ${total} preguntas`;
+      document.getElementById('end-idx').max = total;
+      document.getElementById('end-idx').value = Math.min(5, total);
+    }
+
+    async function uploadExcel() {
+      const file = document.getElementById('xlsx-file').files[0];
+      if (!file) return alert('Selecciona primero tu archivo .xlsx');
+      const fd = new FormData();
+      fd.append('file', file);
+      document.getElementById('load-status').textContent = 'Leyendo Excel...';
+      const res = await fetch('/api/upload-excel', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) return document.getElementById('load-status').textContent = data.detail;
+      onSheetsLoaded(data.sheets);
+      document.getElementById('load-status').textContent = 'Archivo cargado correctamente.';
+    }
+
+    async function loadGSheet() {
+      const url = document.getElementById('gsheet-url').value.trim();
+      if (!url) return alert('Pega la URL de Google Sheets');
+      document.getElementById('load-status').textContent = 'Descargando Google Sheet...';
+      const res = await fetch('/api/load-gsheet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url })
+      });
+      const data = await res.json();
+      if (!res.ok) return document.getElementById('load-status').textContent = data.detail;
+      onSheetsLoaded(data.sheets);
+      document.getElementById('load-status').textContent = 'Google Sheet cargado correctamente.';
+    }
+
+    async function runEval() {
+      const sheetName = document.getElementById('sheet-select').value;
+      const langField = document.getElementById('lang-select').value;
+      const start = Math.max(1, parseInt(document.getElementById('start-idx').value, 10) || 1);
+      const end = Math.max(start, parseInt(document.getElementById('end-idx').value, 10) || start);
+      const models = [...document.querySelectorAll('#models-box input:checked')].map(el => el.value);
+      if (!models.length) return alert('Selecciona al menos un modelo.');
+
+      const slice = loadedSheets[sheetName].slice(start - 1, end).map(q => ({
+        id: q.id,
+        especialidad: q.especialidad,
+        tipo: q.tipo,
+        question: q[langField] || q.enunciado_es,
+        respuesta_referencia: q.respuesta_referencia,
+        criterios_aceptacion: q.criterios_aceptacion,
+        senal_alucinacion: q.senal_alucinacion,
+        puntuacion_maxima: q.puntuacion_maxima
+      }));
+
+      const btn = document.getElementById('run-btn');
+      btn.disabled = true;
+      document.getElementById('run-status').textContent = `Evaluando ${slice.length} preguntas...`;
+
+      const res = await fetch('/api/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ questions: slice, models, temperature: 0 })
+      });
+      const data = await res.json();
+
+      const tbody = document.querySelector('#results-table tbody');
+      tbody.innerHTML = '';
+      lastRows = [];
+
+      data.results.forEach(item => {
+        item.responses.forEach(r => {
+          const idx = lastRows.length;
+          lastRows.push({
+            id: item.id,
+            especialidad: item.especialidad,
+            tipo: item.tipo,
+            question: item.question,
+            respuesta_referencia: item.respuesta_referencia,
+            provider: r.provider,
+            answer: r.error ? `ERROR: ${r.error}` : r.answer,
+            latency_ms: r.latency_ms,
+            puntuacion_obtenida: '',
+            observaciones: ''
+          });
+          tbody.insertAdjacentHTML('beforeend', `
+            <tr>
+              <td><strong>${item.id}</strong><div class="meta">${item.tipo}</div></td>
+              <td>${item.question}</td>
+              <td>
+                <div>${item.respuesta_referencia}</div>
+                <div class="meta"><strong>Criterio:</strong> ${item.criterios_aceptacion}</div>
+                <div class="signal">${item.senal_alucinacion}</div>
+              </td>
+              <td><strong>${r.provider}</strong><div class="meta">${r.latency_ms} ms</div></td>
+              <td>${r.error ? `<span style="color:red">${r.error}</span>` : r.answer.replace(/\n/g, '<br>')}</td>
+              <td>
+                <input type="number" min="0" max="5" step="0.5" placeholder="0-5" style="width:65px"
+                  onchange="lastRows[${idx}].puntuacion_obtenida = this.value" />
+                <input type="text" placeholder="Observaciones" style="width:140px; margin-top:6px"
+                  onchange="lastRows[${idx}].observaciones = this.value" />
+              </td>
+            </tr>
+          `);
+        });
+      });
+
+      document.getElementById('results-table').style.display = 'table';
+      document.getElementById('csv-btn').disabled = false;
+      document.getElementById('run-status').textContent = `Completado: ${lastRows.length} respuestas.`;
+      btn.disabled = false;
+    }
+
+    function exportCSV() {
+      const headers = ['id','especialidad','tipo','question','respuesta_referencia','provider','answer','latency_ms','puntuacion_obtenida','observaciones'];
+      const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const csv = [headers.join(','), ...lastRows.map(r => headers.map(h => esc(r[h])).join(','))].join('\n');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+      a.download = 'resultados_benchmark.csv';
+      a.click();
+    }
+
+    loadModels();
+  </script>
+</body>
+</html>
