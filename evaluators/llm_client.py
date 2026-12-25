@@ -20,7 +20,7 @@ JUDGE_CONFIGS = {
         "label": "Mistral AI",
         "default_model": os.getenv("MISTRAL_JUDGE_MODEL", "mistral-large-latest"),
         "base_url": "https://api.mistral.ai/v1",
-        "supports_temperature": True,
+        "reasoning_effort": "low",
     },
     "qwen": {
         "env_key": "DASHSCOPE_API_KEY",
@@ -28,9 +28,8 @@ JUDGE_CONFIGS = {
         "default_model": os.getenv("QWEN_JUDGE_MODEL", "qwen3.7-plus"),
         "base_url": os.getenv(
             "QWEN_BASE_URL",
-            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
         ),
-        "supports_temperature": True,
         "extra_body": {"enable_thinking": False},
     },
     "claude": {
@@ -38,7 +37,6 @@ JUDGE_CONFIGS = {
         "label": "Claude (Anthropic)",
         "default_model": os.getenv("CLAUDE_JUDGE_MODEL", "claude-sonnet-5-6"),
         "base_url": None,
-        "supports_temperature": False,
     },
 }
 
@@ -198,7 +196,7 @@ async def call_judge_json(
 
     client = AsyncOpenAI(api_key=api_key, base_url=cfg["base_url"])
     model_name = cfg["default_model"]
-    max_tokens = max(max_output_tokens, 800)
+    max_tokens = max(max_output_tokens, 2048 if cfg.get("reasoning_effort") else 800)
     last_err = None
 
     for attempt in range(3):
@@ -215,6 +213,8 @@ async def call_judge_json(
             "temperature": 0.0,
             "max_tokens": max_tokens,
         }
+        if cfg.get("reasoning_effort"):
+            params["reasoning_effort"] = cfg["reasoning_effort"]
         if cfg.get("extra_body"):
             params["extra_body"] = cfg["extra_body"]
 
@@ -223,7 +223,9 @@ async def call_judge_json(
         raw = _extract_content_text(choice.message.content)
 
         if not raw:
-            last_err = ValueError("El juez devolvió una respuesta vacía.")
+            last_err = ValueError(f"El juez devolvió una respuesta vacía (finish_reason={choice.finish_reason}).")
+            if choice.finish_reason == "length":
+                max_tokens = min(max_tokens * 2, 4096)
             await asyncio.sleep(1.0 * (attempt + 1))
             continue
 

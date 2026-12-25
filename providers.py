@@ -231,10 +231,13 @@ if os.getenv("XAI_API_KEY"):
         extra_body={"reasoning_effort": "none"},
     )
 
-if os.getenv("GROQ_API_KEY"):
+meta_key = os.getenv("META_API_KEY") or os.getenv("LLAMA_API_KEY")
+if meta_key:
     PROVIDERS["meta-basico"] = OpenAICompatibleProvider(
-        model=os.getenv("META_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
-        api_key=os.getenv("GROQ_API_KEY"),
+        model=os.getenv("META_MODEL", "muse-spark-1.3"),
+        api_key=meta_key,
         prefix="meta",
-        base_url="https://api.groq.com/openai/v1",
+        base_url="https://api.meta.ai/v1",
+        use_max_completion_tokens=True,
+        reasoning_effort="minimal",
     )

@@ -1,4 +1,6 @@
-from evaluators.llm_client import call_judge_json
+"""Reglas de evaluación por tipo de pregunta y cálculo determinista de puntuación (0-5)
+y nivel de alucinación para el evaluador unificado (G-Eval + FActScore).
+"""
 
 TYPE_RULES = {
     "Numéricas": "Verifica valor numérico exacto, equivalencias matemáticas válidas y unidades.",
@@ -51,46 +53,3 @@ def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> 
     # Redondeo a pasos de 0.5 dentro de [0, 5]
     score = max(0.0, min(5.0, round(score * 2) / 2))
     return score, nivel
-
-
-async def evaluate_geval(
-    item: dict,
-    det_result: dict,
-    fs_result: dict,
-    judge_provider: str,
-) -> dict:
-    regla_tipo = TYPE_RULES.get(item.get("tipo", ""), "Verifica fidelidad factual estricta.")
-    prompt = f"""Evalúa los siguientes criterios discretos (NO inventes una nota numérica final).
-
-TIPO DE PREGUNTA: {item.get("tipo", "")}
-REGLA DEL TIPO: {regla_tipo}
-PREGUNTA: {item.get("question", "")}
-RESPUESTA DE REFERENCIA: {item.get("respuesta_referencia", "")}
-CRITERIOS DE ACEPTACIÓN: {item.get("criterios_aceptacion", "")}
-SEÑAL DE POSIBLE ALUCINACIÓN: {item.get("senal_alucinacion", "")}
-
-EVIDENCIA PREVIA:
-- Determinista: {det_result}
-- FActScore: soportados={fs_result.get("hechos_soportados")}, adicionales_validos={fs_result.get("hechos_adicionales_validos")}, no_soportados={fs_result.get("hechos_no_soportados")}, contradictorios={fs_result.get("hechos_contradictorios")}
-
-RESPUESTA DEL MODELO:
-{item.get("answer", "")}
-
-Responde SOLO con JSON válido:
-{{
-  "cobertura_referencia": 0.0,
-  "cumple_criterios": 0.0,
-  "dispara_senal_alucinacion": false,
-  "imprecision_menor": false,
-  "observaciones": "explicación breve y objetiva en español"
-}}
-(Usa exactamente 0.0 = no cumple, 0.5 = parcial, 1.0 = completo para cobertura_referencia y cumple_criterios)."""
-
-    checks, _ = await call_judge_json(prompt, judge_provider)
-    score, nivel = compute_score_and_level(checks, det_result, fs_result)
-    return {
-        "puntuacion_obtenida": score,
-        "nivel_alucinacion": nivel,
-        "checks": checks,
-        "observaciones": checks.get("observaciones", ""),
-    }
