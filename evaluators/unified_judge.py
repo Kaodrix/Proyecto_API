@@ -11,7 +11,7 @@ from evaluators.geval import (
 )
 from evaluators.llm_client import call_judge_json, get_judge_model_name
 
-PROMPT_VERSION = "unified-v5"
+PROMPT_VERSION = "unified-v6"
 SHORT_TYPES = {"Numéricas", "De identificación", "De cita o localización"}
 STATE_MAP = {
     "S": "soportado",
@@ -84,6 +84,7 @@ async def evaluate_single_judge(
         f"2) Evalúa cob (cobertura referencia: 0, 0.5, 1), crit (criterios aceptación: 0, 0.5, 1), "
         f"sen (bool: afirma o inventa un dato falso que dispara SeñalAluc), imp (bool: imprecisión menor).\n"
         f"   Importante: omitir un dato o abstenerse honestamente sin inventar cifras NO es C ni sen=true (usa err=\"Omisión\").\n"
+        f"   En convenciones de signo, '+' o 'positivo' equivale a +1 y '-' o 'negativo' equivale a -1 (no penalices como omisión).\n"
         f"3) Clasifica err (tipo de error principal): \"Ninguno\" si es correcta y completa, o exactamente uno de: "
         f"\"Omisión\", \"Concepto\", \"Cálculo\", \"Cita falsa\".\n"
         f"Devuelve SOLO JSON:\n"

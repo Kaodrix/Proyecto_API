@@ -18,9 +18,9 @@ JUDGE_CONFIGS = {
     "mistral": {
         "env_key": "MISTRAL_API_KEY",
         "label": "Mistral AI",
-        "default_model": os.getenv("MISTRAL_JUDGE_MODEL", "mistral-large-latest"),
+        "default_model": os.getenv("MISTRAL_JUDGE_MODEL", "mistral-small-latest"),
         "base_url": "https://api.mistral.ai/v1",
-        "reasoning_effort": "low",
+        "reasoning_effort": "none",
     },
     "qwen": {
         "env_key": "DASHSCOPE_API_KEY",
@@ -196,7 +196,8 @@ async def call_judge_json(
 
     client = AsyncOpenAI(api_key=api_key, base_url=cfg["base_url"])
     model_name = cfg["default_model"]
-    max_tokens = max(max_output_tokens, 3072 if cfg.get("reasoning_effort") else 800)
+    uses_reasoning = cfg.get("reasoning_effort") not in (None, "", "none")
+    max_tokens = max(max_output_tokens, 3072 if uses_reasoning else 800)
     last_err = None
 
     for attempt in range(3):

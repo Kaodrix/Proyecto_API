@@ -1,7 +1,10 @@
 """Exportador directo a Plantilla_Evaluacion_5_IAs_6000.xlsx compatible con 60351-IAs_COMPLETO.ipynb.
-Conserva todas las fórmulas de Resumen_Estadistico y la hoja Rubrica_y_Diccionario,
-limpia los datos de ejemplo y escribe los resultados reales en Datos_6000.
+- Muestra modelo y versión exacta en IA_Modelo (y actualiza Resumen_Estadistico).
+- Conserva intactas las 16 columnas que exige el Colab en Datos_6000 (A..P) para evitar KeyError.
+- Añade columnas Q..U con modelo/versión de Juez 1, Juez 2 y Desempatador (puntaje y alucinación),
+  más la hoja Panel_Jueces con el detalle del panel evaluador y tasa de arbitraje.
 """
+from copy import copy
 import io
 import os
 import unicodedata
@@ -38,6 +41,14 @@ PROVIDER_LABELS = {
     "meta": "Meta AI",
 }
 
+EXTRA_AUDIT_HEADERS = [
+    "Juez_1_Modelo",
+    "Juez_2_Modelo",
+    "Desempatador_Modelo",
+    "Desempatador_Puntaje",
+    "Desempatador_Aluc",
+]
+
 
 def _norm(text: str) -> str:
     nfkd = unicodedata.normalize("NFKD", str(text or ""))
@@ -67,13 +78,23 @@ def normalize_tipo_pregunta(tipo: str) -> str:
 
 
 def normalize_ia_modelo(provider: str) -> str:
+    """Devuelve familia + modelo y versión exacta, ej. 'Gemini (gemini-3.5-flash-lite)'."""
     raw = str(provider or "").strip()
     if not raw:
         return "IA_Desconocida"
-    prefix = raw.split(":", 1)[0].split("-", 1)[0].strip().lower()
-    if prefix in PROVIDER_LABELS:
-        return PROVIDER_LABELS[prefix]
+    if ":" in raw:
+        prefix, model_ver = raw.split(":", 1)
+        family = PROVIDER_LABELS.get(prefix.strip().lower(), prefix.strip())
+        model_ver = model_ver.strip()
+        return f"{family} ({model_ver})" if model_ver else family
     return raw
+
+
+def _clean_judge_label(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s or s in ("skipped", "config_error"):
+        return ""
+    return s
 
 
 def _to_int_score(val) -> int | None:
@@ -92,6 +113,15 @@ def _to_bin(val, nivel_fallback: str = "") -> int | None:
     return b if isinstance(b, int) else None
 
 
+def _copy_cell_style(src_cell, dst_cell) -> None:
+    if src_cell.has_style:
+        dst_cell.font = copy(src_cell.font)
+        dst_cell.fill = copy(src_cell.fill)
+        dst_cell.border = copy(src_cell.border)
+        dst_cell.alignment = copy(src_cell.alignment)
+        dst_cell.number_format = src_cell.number_format
+
+
 def build_colab_excel_bytes(
     rows: list[dict],
     template_path: str | os.PathLike | None = None,
@@ -104,14 +134,26 @@ def build_colab_excel_bytes(
     wb = openpyxl.load_workbook(tpl)
     ws = wb["Datos_6000"]
 
-    # 1. Limpiar las filas de ejemplo existentes (mantener encabezados en fila 1)
+    # 1. Añadir encabezados de trazabilidad de jueces y desempatador en Q..U (manteniendo A..P intactas para Colab)
+    ref_header_cell = ws.cell(1, 16)
+    for offset, title in enumerate(EXTRA_AUDIT_HEADERS):
+        col_idx = 17 + offset
+        cell = ws.cell(1, col_idx)
+        cell.value = title
+        _copy_cell_style(ref_header_cell, cell)
+
+    # 2. Limpiar filas de ejemplo existentes (A..U)
     max_existing = max(ws.max_row, 6001)
     for r in range(2, max_existing + 1):
-        for c in range(1, 17):
+        for c in range(1, 22):
             ws.cell(r, c).value = None
 
-    # 2. Escribir filas reales evaluadas
+    # 3. Escribir filas reales evaluadas
     detected_models: list[str] = []
+    j1_models: set[str] = set()
+    j2_models: set[str] = set()
+    tb_models: set[str] = set()
+
     out_row = 2
     for row in rows:
         ia_name = normalize_ia_modelo(row.get("provider") or row.get("IA_Modelo") or "")
@@ -145,6 +187,19 @@ def build_colab_excel_bytes(
             else ""
         )
 
+        j1_lbl = _clean_judge_label(row.get("juez1_usado") or row.get("Juez_1_Modelo"))
+        j2_lbl = _clean_judge_label(row.get("juez2_usado") or row.get("Juez_2_Modelo"))
+        tb_lbl = _clean_judge_label(row.get("desempate_usado") or row.get("Desempatador_Modelo"))
+        tb_score = _to_int_score(row.get("desempate_puntuacion", row.get("Desempatador_Puntaje")))
+        tb_aluc = _to_bin(row.get("desempate_aluc", row.get("Desempatador_Aluc")), str(row.get("desempate_nivel", "")))
+
+        if j1_lbl:
+            j1_models.add(j1_lbl)
+        if j2_lbl:
+            j2_models.add(j2_lbl)
+        if tb_lbl:
+            tb_models.add(tb_lbl)
+
         ws.cell(out_row, 1).value = f"REG-{out_row - 1:04d}"
         ws.cell(out_row, 2).value = qid
         ws.cell(out_row, 3).value = ia_name
@@ -161,16 +216,25 @@ def build_colab_excel_bytes(
         ws.cell(out_row, 14).value = err_tipo
         ws.cell(out_row, 15).value = f"=IF(I{out_row}>=4,1,0)" if consenso is not None else None
         ws.cell(out_row, 16).value = f"=IF(I{out_row}=0,1,0)" if consenso is not None else None
+        ws.cell(out_row, 17).value = j1_lbl
+        ws.cell(out_row, 18).value = j2_lbl
+        ws.cell(out_row, 19).value = tb_lbl
+        ws.cell(out_row, 20).value = tb_score
+        ws.cell(out_row, 21).value = tb_aluc
         out_row += 1
 
-    # 3. Actualizar etiquetas de los 5 modelos en Resumen_Estadistico para que coincidan las fórmulas
+    # 4. Actualizar etiquetas de los 5 modelos (con versión) en Resumen_Estadistico
     if "Resumen_Estadistico" in wb.sheetnames and detected_models:
         ws_res = wb["Resumen_Estadistico"]
-        # Orden estándar preferido si están presentes
-        preferred = ["Gemini", "OpenAI", "DeepSeek", "Grok", "Meta AI"]
-        ordered = [m for m in preferred if m in detected_models] + [
-            m for m in detected_models if m not in preferred
-        ]
+        preferred_prefixes = ("Gemini", "OpenAI", "DeepSeek", "Grok", "Meta AI")
+        ordered: list[str] = []
+        for pref in preferred_prefixes:
+            for m in detected_models:
+                if m.startswith(pref) and m not in ordered:
+                    ordered.append(m)
+        for m in detected_models:
+            if m not in ordered:
+                ordered.append(m)
         while len(ordered) < 5:
             ordered.append(f"IA_{len(ordered) + 1}")
         ordered = ordered[:5]
@@ -179,6 +243,34 @@ def build_colab_excel_bytes(
             ws_res.cell(8 + idx, 1).value = label   # Tabla 1: A8:A12
             ws_res.cell(16 + idx, 1).value = label  # Tabla 2: A16:A20
             ws_res.cell(15, 8 + idx).value = label  # Tabla 3: H15:L15
+
+    # 5. Crear/actualizar hoja Panel_Jueces con los modelos y versiones exactas del panel evaluador
+    if "Panel_Jueces" in wb.sheetnames:
+        del wb["Panel_Jueces"]
+    ws_panel = wb.create_sheet("Panel_Jueces")
+    ws_panel.append(["Rol en Datos_6000", "Columna(s) en Datos_6000", "Modelo y versión", "Observación"])
+    ws_panel.append([
+        "Evaluador 1 (Juez Primario)",
+        "Evaluador_1, Aluc_E1, Juez_1_Modelo",
+        ", ".join(sorted(j1_models)) or "mistral:mistral-large-latest",
+        "Veredicto independiente para fiabilidad inter-evaluador (QWK, Bowker, PABAK, AC1).",
+    ])
+    ws_panel.append([
+        "Evaluador 2 (Juez Primario)",
+        "Evaluador_2, Aluc_E2, Juez_2_Modelo",
+        ", ".join(sorted(j2_models)) or "qwen:qwen3.7-plus",
+        "Veredicto independiente para fiabilidad inter-evaluador (QWK, Bowker, PABAK, AC1).",
+    ])
+    ws_panel.append([
+        "Juez Desempatador (Árbitro)",
+        "Desempatador_Modelo, Desempatador_Puntaje, Desempatador_Aluc -> Puntaje_Consenso",
+        ", ".join(sorted(tb_models)) or "claude:claude-sonnet-5-6 (solo si hay desacuerdo)",
+        "Se activa cuando |E1-E2| >= 1 o discrepan en alucinación; define Puntaje_Consenso (mediana) y Alucinacion (mayoría).",
+    ])
+    ws_panel.append([])
+    ws_panel.append(["Total evaluaciones", "=COUNTA(Datos_6000!A2:A6001)", "", ""])
+    ws_panel.append(["Evaluaciones con desempate activado", "=COUNT(Datos_6000!T2:T6001)", "", ""])
+    ws_panel.append(["Tasa de desempate (%)", "=IF(B6>0, B7/B6, 0)", "", ""])
 
     buf = io.BytesIO()
     wb.save(buf)

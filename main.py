@@ -209,7 +209,7 @@ async def evaluate_batch(req: EvalRequest):
         if m not in PROVIDERS:
             raise HTTPException(status_code=400, detail=f"Modelo no soportado o sin API key: {m}")
 
-    semaphore = asyncio.Semaphore(2)
+    semaphore = asyncio.Semaphore(5)
 
     async def run_one(item: QuestionItem):
         async def call_model(model_key: str):
@@ -273,7 +273,7 @@ async def judge_batch(req: JudgeBatchRequest):
             detail="El desempatador debe ser distinto a Juez 1 y Juez 2.",
         )
 
-    semaphore = asyncio.Semaphore(3)
+    semaphore = asyncio.Semaphore(6)
 
     async def run_one(item: JudgeItem):
         async with semaphore:

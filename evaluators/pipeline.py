@@ -201,10 +201,10 @@ async def run_evaluation_pipeline(
         else None
     )
 
-    # 4. Desempatador (Claude) solo si hay desacuerdo en puntaje (>=1) o alucinación, o si falló uno
+    # 4. Desempatador (Claude) si hay desacuerdo mayor en puntaje (>=2), desacuerdo en alucinación, o si falló uno
     necesita_desempate = (
         (acuerdo is False)
-        or (isinstance(diferencia, (int, float)) and diferencia >= 1)
+        or (isinstance(diferencia, (int, float)) and diferencia >= 2)
         or (v1.get("ok") != v2.get("ok"))
     )
 

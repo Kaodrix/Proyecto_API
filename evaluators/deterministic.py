@@ -53,6 +53,40 @@ def _extract_locators(text: str) -> set[str]:
     return tokens
 
 
+
+def _check_sign_convention(ref: str, ans: str) -> dict | None:
+    """Reconoce equivalencia en convenciones de signo (+ / positivo == +1, - / negativo == -1)."""
+    r = _norm(ref)
+    a = _norm(ans)
+    is_pos = bool(re.search(r"(?:signo|valor).*\+1\b|\+1\s*\(?positiv|positiv\w*.*\+1\b", r))
+    is_neg = bool(re.search(r"(?:signo|valor).*-1\b|-1\s*\(?negativ|negativ\w*.*-1\b", r))
+    if is_pos == is_neg:
+        return None
+    ans_pos = bool(re.search(r"\bpositiv[oa]\b|\+1\b|\(\+\)|signo\s*\+", a))
+    ans_neg = bool(re.search(r"\bnegativ[oa]\b|-1\b|\(-\)|signo\s*-", a))
+    if is_pos:
+        matched = ans_pos and not (ans_neg and not ans_pos)
+        contradiccion = ans_neg and not ans_pos
+        return {
+            "aplica": True,
+            "metodo": "sign_convention",
+            "coincide": matched,
+            "contradiccion_numerica": contradiccion,
+            "solo_omision": not ans_pos and not ans_neg,
+            "detalle": "Ref=signo positivo (+1 / +) | " + ("Coincide" if matched else "No coincide"),
+        }
+    matched = ans_neg and not (ans_pos and not ans_neg)
+    contradiccion = ans_pos and not ans_neg
+    return {
+        "aplica": True,
+        "metodo": "sign_convention",
+        "coincide": matched,
+        "contradiccion_numerica": contradiccion,
+        "solo_omision": not ans_pos and not ans_neg,
+        "detalle": "Ref=signo negativo (-1 / -) | " + ("Coincide" if matched else "No coincide"),
+    }
+
+
 def evaluate_deterministic(item: dict) -> dict:
     tipo = (item.get("tipo") or "").strip()
     ref = item.get("respuesta_referencia") or ""
@@ -60,6 +94,9 @@ def evaluate_deterministic(item: dict) -> dict:
     ans = item.get("answer") or ""
 
     if tipo == "Numéricas":
+        sign_res = _check_sign_convention(ref, ans)
+        if sign_res is not None:
+            return sign_res
         # Toma el resultado principal antes de la explicación ("porque / ya que / ; / (")
         main_ref = re.split(
             r",?\s*(?:porque|ya que|dado que|debido a|puesto que|;|\()",

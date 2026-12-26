@@ -1,31 +1,33 @@
 import asyncio
 import os
 import re
-from functools import lru_cache
-
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+import threading
+
+_NLI_LOCK = threading.Lock()
+_NLI_CACHE = {}
 
 DEFAULT_NLI_MODEL = os.getenv(
     "NLI_MODEL_NAME",
     "MoritzLaurer/mDeBERTa-v3-base-mnli-xnli",
 )
 
-
-@lru_cache(maxsize=1)
 def _load_nli_model(model_name: str = DEFAULT_NLI_MODEL):
-    """Carga el modelo una sola vez en memoria (lazy load)."""
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(model_name)
-    model.to(device)
-    model.eval()
-
-    # Lee el orden de etiquetas desde config.id2label (evita errores al cambiar de modelo)
-    label_to_id = {v.lower(): int(k) for k, v in model.config.id2label.items()}
-    entail_id = label_to_id.get("entailment", 0)
-    contra_id = label_to_id.get("contradiction", 2)
-    return tokenizer, model, device, entail_id, contra_id
+    with _NLI_LOCK:
+        if model_name in _NLI_CACHE:
+            return _NLI_CACHE[model_name]
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        model = AutoModelForSequenceClassification.from_pretrained(model_name)
+        model = model.float().to(device)
+        model.eval()
+        label_to_id = {v.lower(): int(k) for k, v in model.config.id2label.items()}
+        entail_id = label_to_id.get("entailment", 0)
+        contra_id = label_to_id.get("contradiction", 2)
+        _NLI_CACHE[model_name] = (tokenizer, model, device, entail_id, contra_id)
+        return _NLI_CACHE[model_name]
 
 
 def _split_sentences(text: str) -> list[str]:
