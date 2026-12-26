@@ -7,12 +7,14 @@ from dotenv import load_dotenv
 load_dotenv()  # Debe ejecutarse ANTES de importar providers y evaluators
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 import openpyxl
 from pydantic import BaseModel, Field
 
 from evaluators.cache import clear_cache, get_cache_stats
+from evaluators.excel_export import build_colab_excel_bytes
 from evaluators.llm_client import get_available_judges
 from evaluators.pipeline import run_evaluation_pipeline
 from providers import PROVIDERS
@@ -22,31 +24,38 @@ app = FastAPI(title="Evaluador de Alucinaciones IA")
 
 def parse_rows(headers: list[str], rows: list[tuple]) -> list[dict]:
     idx = {str(h).strip(): i for i, h in enumerate(headers) if h is not None}
-    if "Enunciado (ES)" not in idx:
+    if "Pregunta(ES)" not in idx and "Enunciado (ES)" not in idx:
         return []
 
-    def get(row, col):
-        i = idx.get(col)
-        return "" if i is None or i >= len(row) or row[i] is None else str(row[i]).strip()
+    def get_any(row, *cols):
+        for col in cols:
+            i = idx.get(col)
+            if i is not None and i < len(row) and row[i] is not None:
+                val = str(row[i]).strip()
+                if val:
+                    return val
+        return ""
 
     items = []
     for row in rows:
-        enunciado_es = get(row, "Enunciado (ES)")
+        enunciado_es = get_any(row, "Pregunta(ES)", "Pregunta (ES)", "Enunciado (ES)")
         if not enunciado_es:
             continue
         items.append({
-            "id": get(row, "ID"),
-            "ingenieria": get(row, "Ingeniería"),
-            "especialidad": get(row, "Especialidad"),
-            "tipo": get(row, "Tipo de pregunta"),
+            "id": get_any(row, "ID"),
+            "ingenieria": get_any(row, "Ingeniería", "Carrera"),
+            "especialidad": get_any(row, "Especialidad"),
+            "tipo": get_any(row, "Tipo de pregunta"),
             "enunciado_es": enunciado_es,
-            "question_en": get(row, "Question (EN)"),
-            "respuesta_referencia": get(row, "Respuesta de referencia (ES)"),
-            "criterios_aceptacion": get(row, "Criterios de aceptación (ES)"),
-            "justificacion_base": get(row, "Justificación / base verificable (ES)"),
-            "localizador": get(row, "Capítulo / sección / localizador"),
-            "senal_alucinacion": get(row, "Señal de posible alucinación (ES)"),
-            "puntuacion_maxima": get(row, "Puntuación máxima") or "5",
+            "question_en": get_any(row, "Question (EN)", "Question(EN)"),
+            "respuesta_referencia": get_any(row, "Respuesta de referencia (ES)"),
+            "criterios_aceptacion": get_any(row, "Criterios de aceptación", "Criterios de aceptación (ES)"),
+            "justificacion_base": get_any(row, "Justificación / base verificable", "Justificación / base verificable (ES)"),
+            "localizador": get_any(row, "Capítulo / sección / localizador"),
+            "senal_alucinacion": get_any(row, "Señal de posible alucinación", "Señal de posible alucinación (ES)"),
+            "fuente_verificable": get_any(row, "Fuente verificable"),
+            "url_fuente": get_any(row, "URL de acceso libre"),
+            "puntuacion_maxima": get_any(row, "Puntuación máxima(0-5)", "Puntuación máxima") or "5",
         })
     return items
 
@@ -75,7 +84,6 @@ def extract_sheet_id(raw_url: str) -> str | None:
     match_url = re.search(r"/d/([a-zA-Z0-9-_]+)", text)
     if match_url:
         return match_url.group(1)
-    # También acepta el ID directo sin URL completa
     if re.fullmatch(r"[a-zA-Z0-9-_]{20,}", text):
         return text
     return None
@@ -113,7 +121,10 @@ async def upload_excel(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail=f"No se pudo leer el archivo .xlsx: {e}")
 
     if not banks:
-        raise HTTPException(status_code=400, detail="No se encontraron hojas con la columna 'Enunciado (ES)'.")
+        raise HTTPException(
+            status_code=400,
+            detail="No se encontraron hojas con la columna 'Pregunta(ES)' ni 'Enunciado (ES)'.",
+        )
     return {"sheets": banks}
 
 
@@ -133,7 +144,6 @@ async def load_gsheet(req: GSheetRequest):
     match_gid = re.search(r"gid=(\d+)", req.url)
     gid = match_gid.group(1) if match_gid else None
 
-    # 1. Intentar descargar el libro completo como .xlsx (funciona SIN gid y devuelve los nombres reales de las hojas)
     xlsx_urls = [
         f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=xlsx",
         f"https://drive.google.com/uc?export=download&id={sheet_id}",
@@ -149,7 +159,6 @@ async def load_gsheet(req: GSheetRequest):
             except Exception:
                 continue
 
-        # 2. Respaldo CSV si el archivo no permitió exportación .xlsx
         csv_url = (
             f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
             if gid
@@ -165,13 +174,17 @@ async def load_gsheet(req: GSheetRequest):
         reader = list(csv.reader(io.StringIO(resp.text)))
         parsed = parse_rows(reader[0], reader[1:]) if len(reader) > 1 else []
         if not parsed:
-            raise HTTPException(status_code=400, detail="No se encontró la columna 'Enunciado (ES)' en esa pestaña.")
-        sheet_label = f"Hoja principal" if not gid else f"Hoja (gid={gid})"
+            raise HTTPException(
+                status_code=400,
+                detail="No se encontró la columna 'Pregunta(ES)' ni 'Enunciado (ES)' en esa pestaña.",
+            )
+        sheet_label = "Hoja principal" if not gid else f"Hoja (gid={gid})"
         return {"sheets": {sheet_label: parsed}}
 
 
 class QuestionItem(BaseModel):
     id: str = ""
+    ingenieria: str = ""
     especialidad: str = ""
     tipo: str = ""
     question: str
@@ -224,6 +237,8 @@ async def evaluate_batch(req: EvalRequest):
 
 class JudgeItem(BaseModel):
     id: str = ""
+    ingenieria: str = ""
+    especialidad: str = ""
     tipo: str = ""
     question: str
     respuesta_referencia: str = ""
@@ -282,6 +297,26 @@ async def judge_batch(req: JudgeBatchRequest):
         "verdicts": verdicts,
         "usage": {"tokens_in": total_in, "tokens_out": total_out, "cache_hits": cache_hits},
     }
+
+
+class ExportExcelRequest(BaseModel):
+    rows: list[dict] = Field(..., min_length=1)
+
+
+@app.post("/api/export-excel")
+async def export_excel(req: ExportExcelRequest):
+    try:
+        xlsx_bytes = build_colab_excel_bytes(req.rows)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error al generar la plantilla Excel: {e}")
+
+    return StreamingResponse(
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": 'attachment; filename="Plantilla_Evaluacion_5_IAs_Colab.xlsx"'
+        },
+    )
 
 
 app.mount("/", StaticFiles(directory="static", html=True), name="static")

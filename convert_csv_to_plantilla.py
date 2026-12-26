@@ -1,0 +1,53 @@
+"""Convierte uno o varios CSV exportados por la app web en la plantilla Excel
+lista para subir a Google Colab (60351-IAs_COMPLETO.ipynb).
+
+Uso:
+    python convert_csv_to_plantilla.py lote1.csv lote2.csv -o Plantilla_Evaluacion_5_IAs_6000_FINAL.xlsx
+"""
+import argparse
+import csv
+from pathlib import Path
+
+from evaluators.excel_export import DEFAULT_TEMPLATE_PATH, build_colab_excel_bytes
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Combina uno o más CSV de evaluación y rellena Plantilla_Evaluacion_5_IAs_6000.xlsx"
+    )
+    parser.add_argument("csv_files", nargs="+", help="Uno o más archivos CSV exportados desde la app")
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="Plantilla_Evaluacion_5_IAs_6000_FINAL.xlsx",
+        help="Archivo Excel de salida listo para Colab",
+    )
+    parser.add_argument(
+        "-t",
+        "--template",
+        default=str(DEFAULT_TEMPLATE_PATH),
+        help="Ruta a Plantilla_Evaluacion_5_IAs_6000.xlsx",
+    )
+    args = parser.parse_args()
+
+    all_rows: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for path_str in args.csv_files:
+        p = Path(path_str)
+        with p.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                key = (row.get("id", "").strip(), row.get("provider", "").strip())
+                if key != ("", "") and key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                all_rows.append(row)
+
+    xlsx_bytes = build_colab_excel_bytes(all_rows, template_path=args.template)
+    out_path = Path(args.output)
+    out_path.write_bytes(xlsx_bytes)
+    print(f"Listo: {len(all_rows)} filas exportadas a {out_path}")
+
+
+if __name__ == "__main__":
+    main()

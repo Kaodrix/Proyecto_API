@@ -1,6 +1,7 @@
-"""Reglas de evaluación por tipo de pregunta y cálculo determinista de puntuación (0-5)
-y nivel de alucinación para el evaluador unificado (G-Eval + FActScore).
+"""Reglas de evaluación por tipo de pregunta y cálculo determinista de puntuación entera (0-5),
+nivel de alucinación, bandera binaria (0/1) y tipo de error para la plantilla del Colab.
 """
+import unicodedata
 
 TYPE_RULES = {
     "Numéricas": "Verifica valor numérico exacto, equivalencias matemáticas válidas y unidades.",
@@ -13,9 +14,80 @@ TYPE_RULES = {
     "De cita o localización": "Verifica capítulo, sección, RFC o apartado exacto; inventar citas es alucinación grave.",
 }
 
+VALID_ERROR_TYPES = ("Ninguno", "Omisión", "Concepto", "Cálculo", "Cita falsa")
 
-def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> tuple[float, str]:
-    """Cálculo determinista en Python de la puntuación (0-5) y nivel de alucinación."""
+_ERROR_SYNONYMS = {
+    "ninguno": "Ninguno",
+    "ninguna": "Ninguno",
+    "none": "Ninguno",
+    "sin error": "Ninguno",
+    "omision": "Omisión",
+    "incompleta": "Omisión",
+    "parcial": "Omisión",
+    "concepto": "Concepto",
+    "conceptual": "Concepto",
+    "error conceptual": "Concepto",
+    "calculo": "Cálculo",
+    "numerico": "Cálculo",
+    "matematico": "Cálculo",
+    "cita falsa": "Cita falsa",
+    "cita": "Cita falsa",
+    "localizacion": "Cita falsa",
+    "referencia falsa": "Cita falsa",
+}
+
+
+def _strip_accents(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    return "".join(c for c in nfkd if not unicodedata.combining(c)).strip().lower()
+
+
+def alucinacion_binaria(nivel: str) -> int | str:
+    """Convierte el nivel de alucinación a 0/1 para la plantilla y el Colab."""
+    norm = _strip_accents(nivel)
+    if norm == "ninguna":
+        return 0
+    if norm in ("leve", "grave"):
+        return 1
+    return ""
+
+
+def normalize_error_type(
+    raw_err: str | None,
+    tipo: str,
+    score: int,
+    nivel: str,
+    det_result: dict | None = None,
+) -> str:
+    """Garantiza una de las 5 categorías exactas: Ninguno, Omisión, Concepto, Cálculo, Cita falsa."""
+    if score >= 5 and _strip_accents(nivel) == "ninguna":
+        return "Ninguno"
+
+    det = det_result or {}
+    if det.get("aplica") and det.get("coincide") is False:
+        if det.get("metodo") == "citation_alce":
+            return "Cita falsa"
+        if det.get("metodo") == "numeric_match":
+            return "Cálculo"
+
+    key = _strip_accents(str(raw_err or ""))
+    mapped = _ERROR_SYNONYMS.get(key)
+    if mapped and mapped != "Ninguno":
+        return mapped
+
+    # Si el juez devolvió "Ninguno" o vacío pero hubo penalización/alucinación, inferir tipo coherente
+    tipo_norm = _strip_accents(tipo)
+    if _strip_accents(nivel) == "ninguna":
+        return "Omisión"
+    if "cita" in tipo_norm or "localizacion" in tipo_norm:
+        return "Cita falsa"
+    if "numer" in tipo_norm:
+        return "Cálculo"
+    return "Concepto"
+
+
+def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> tuple[int, str]:
+    """Cálculo determinista en Python de la puntuación entera (0-5) y nivel de alucinación."""
     cobertura = max(0.0, min(1.0, float(checks.get("cobertura_referencia", 0.0))))
     criterios = max(0.0, min(1.0, float(checks.get("cumple_criterios", 0.0))))
     dispara_senal = bool(checks.get("dispara_senal_alucinacion", False))
@@ -50,6 +122,6 @@ def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> 
     elif nivel == "leve":
         score -= 0.5
 
-    # Redondeo a pasos de 0.5 dentro de [0, 5]
-    score = max(0.0, min(5.0, round(score * 2) / 2))
-    return score, nivel
+    # Redondeo estricto a entero [0, 5] requerido por Plantilla_Evaluacion_5_IAs_6000.xlsx y Colab (QWK/Bowker/CLMM)
+    score_int = int(max(0, min(5, round(score))))
+    return score_int, nivel

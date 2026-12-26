@@ -1,12 +1,17 @@
-"""Evaluador unificado de una sola llamada por juez (FActScore + G-Eval).
+"""Evaluador unificado de una sola llamada por juez (FActScore + G-Eval + Error_Tipo).
 Reduce en ~50% el consumo de API frente a ejecutar FActScore y G-Eval en llamadas separadas,
 usa claves JSON compactas y guarda cada veredicto en caché SQLite persistente.
 """
 from evaluators.cache import get_cached, make_cache_key, set_cached
-from evaluators.geval import TYPE_RULES, compute_score_and_level
+from evaluators.geval import (
+    TYPE_RULES,
+    alucinacion_binaria,
+    compute_score_and_level,
+    normalize_error_type,
+)
 from evaluators.llm_client import call_judge_json, get_judge_model_name
 
-PROMPT_VERSION = "unified-v3"
+PROMPT_VERSION = "unified-v4"
 SHORT_TYPES = {"Numéricas", "De identificación", "De cita o localización"}
 STATE_MAP = {
     "S": "soportado",
@@ -57,7 +62,11 @@ async def evaluate_single_judge(
 
     regla = TYPE_RULES.get(tipo, "Verifica fidelidad factual estricta.")
     max_facts = 3 if tipo in SHORT_TYPES else 6
-    det_line = f"{det_result.get('metodo')}={det_result.get('coincide')} ({det_result.get('detalle', '')})" if det_result.get("aplica") else "N/A"
+    det_line = (
+        f"{det_result.get('metodo')}={det_result.get('coincide')} ({det_result.get('detalle', '')})"
+        if det_result.get("aplica")
+        else "N/A"
+    )
 
     prompt = (
         f"Evalúa en 1 paso (FActScore + G-Eval). Tipo: {tipo}. Regla: {regla}\n"
@@ -74,8 +83,10 @@ async def evaluate_single_judge(
         f"S=soportado por Ref/Base, A=adicional técnico válido, N=no soportado/dudoso, C=contradictorio/inventado.\n"
         f"2) Evalúa cob (cobertura referencia: 0, 0.5, 1), crit (criterios aceptación: 0, 0.5, 1), "
         f"sen (bool: dispara SeñalAluc), imp (bool: imprecisión menor).\n"
+        f"3) Clasifica err (tipo de error principal): \"Ninguno\" si es correcta y completa, o exactamente uno de: "
+        f"\"Omisión\", \"Concepto\", \"Cálculo\", \"Cita falsa\".\n"
         f"Devuelve SOLO JSON:\n"
-        f'{{"abs":false,"h":[["hecho corto","S|A|N|C"]],"cob":0.0,"crit":0.0,"sen":false,"imp":false,"obs":"máx 20 palabras en español"}}'
+        f'{{"abs":false,"h":[["hecho corto","S|A|N|C"]],"cob":0.0,"crit":0.0,"sen":false,"imp":false,"err":"Ninguno","obs":"máx 20 palabras en español"}}'
     )
 
     max_out = 512 if tipo in SHORT_TYPES else 800
@@ -134,6 +145,7 @@ async def evaluate_single_judge(
         "observaciones": str(raw.get("obs", "")).strip(),
     }
     score, nivel = compute_score_and_level(checks, det_result, fs_result)
+    error_tipo = normalize_error_type(raw.get("err"), tipo, score, nivel, det_result)
 
     verdict = {
         "ok": True,
@@ -148,6 +160,8 @@ async def evaluate_single_judge(
         "hechos_contradictorios": fs_result["hechos_contradictorios"],
         "puntuacion_obtenida": score,
         "nivel_alucinacion": nivel,
+        "alucinacion_binaria": alucinacion_binaria(nivel),
+        "error_tipo": error_tipo,
         "observaciones": checks["observaciones"],
         "tokens_in": usage.get("tokens_in", 0),
         "tokens_out": usage.get("tokens_out", 0),

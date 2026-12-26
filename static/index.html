@@ -22,6 +22,7 @@
     .b-leve { background: #fef7e0; color: #b06000; }
     .b-grave { background: #fce8e6; color: #c5221f; }
     .b-cache { background: #e8f0fe; color: #1967d2; margin-left: 4px; }
+    .b-err { background: #f3e8fd; color: #7627bb; margin-left: 4px; }
     .usage-bar { background: #eef3fd; border: 1px solid #d2e3fc; border-radius: 6px; padding: .45rem .75rem; font-size: 12px; color: #174ea6; margin-top: .6rem; display: none; }
   </style>
 </head>
@@ -73,6 +74,7 @@
       </label>
       <button id="judge-btn" onclick="runJudge()" style="background:#7b1fa2" disabled>2. Evaluar (Panel Externo)</button>
       <button id="csv-btn" onclick="exportCSV()" style="background:#34a853" disabled>Exportar CSV</button>
+      <button id="xlsx-btn" onclick="exportExcelColab()" style="background:#137333" disabled>Exportar Excel (Colab)</button>
     </div>
 
     <div class="row" style="margin-top:.55rem">
@@ -182,6 +184,7 @@
       document.querySelector('#results-table tbody').innerHTML = '';
       document.getElementById('judge-btn').disabled = true;
       document.getElementById('csv-btn').disabled = true;
+      document.getElementById('xlsx-btn').disabled = true;
       document.getElementById('load-status').textContent = 'Fuente limpiada. Puedes cargar otro Excel o enlace de Google Sheets.';
       document.getElementById('run-status').textContent = '';
       document.getElementById('usage-bar').style.display = 'none';
@@ -253,6 +256,7 @@
 
       const slice = loadedSheets[sheetName].slice(start - 1, end).map(q => ({
         id: q.id,
+        ingenieria: q.ingenieria,
         especialidad: q.especialidad,
         tipo: q.tipo,
         question: q[langField] || q.enunciado_es,
@@ -290,6 +294,7 @@
           const idx = lastRows.length;
           lastRows.push({
             id: item.id,
+            ingenieria: item.ingenieria || '',
             especialidad: item.especialidad,
             tipo: item.tipo,
             question: item.question,
@@ -306,7 +311,6 @@
             nli_align_score: '',
             nli_contradiction_max: '',
             nli_contradiction_mean: '',
-            // Resultado Juez 1
             juez1_usado: '',
             juez1_factscore: '',
             juez1_precision_factual: '',
@@ -316,8 +320,8 @@
             juez1_hechos_contradictorios: '',
             juez1_puntuacion: '',
             juez1_nivel: '',
+            juez1_error_tipo: '',
             juez1_observaciones: '',
-            // Resultado Juez 2
             juez2_usado: '',
             juez2_factscore: '',
             juez2_precision_factual: '',
@@ -327,24 +331,33 @@
             juez2_hechos_contradictorios: '',
             juez2_puntuacion: '',
             juez2_nivel: '',
+            juez2_error_tipo: '',
             juez2_observaciones: '',
-            // Desempate y consenso final
             desempate_activado: false,
             desempate_usado: '',
             desempate_puntuacion: '',
             desempate_nivel: '',
+            desempate_error_tipo: '',
             desempate_observaciones: '',
             promedio_puntaje: '',
             diferencia_puntaje: '',
             acuerdo_alucinacion: '',
             puntaje_final: '',
-            nivel_final: ''
+            nivel_final: '',
+            aluc_e1: '',
+            aluc_e2: '',
+            alucinacion_final: '',
+            error_tipo_final: ''
           });
 
           const cacheTag = r.from_cache ? '<span class="badge b-cache">caché $0</span>' : '';
           tbody.insertAdjacentHTML('beforeend', `
             <tr>
-              <td><strong>${escapeHtml(item.id)}</strong><div class="meta">${escapeHtml(item.tipo)}</div></td>
+              <td>
+                <strong>${escapeHtml(item.id)}</strong>
+                <div class="meta">${escapeHtml(item.ingenieria || '')}</div>
+                <div class="meta">${escapeHtml(item.tipo)}</div>
+              </td>
               <td>${escapeHtml(item.question)}</td>
               <td>
                 <div>${escapeHtml(item.respuesta_referencia)}</div>
@@ -354,14 +367,14 @@
               <td><strong>${escapeHtml(r.provider)}</strong><div class="meta">${r.latency_ms} ms ${cacheTag}</div></td>
               <td>${r.error ? `<span style="color:red">${escapeHtml(r.error)}</span>` : escapeHtml(r.answer).replace(/\n/g, '<br>')}</td>
               <td class="j1-cell">
-                <input type="number" min="0" max="5" step="0.5" placeholder="0-5" style="width:62px"
+                <input type="number" min="0" max="5" step="1" placeholder="0-5" style="width:62px"
                   onchange="lastRows[${idx}].juez1_puntuacion = this.value" />
                 <div class="j1-badge"></div>
                 <input type="text" placeholder="Obs. Juez 1" style="width:175px; margin-top:6px"
                   onchange="lastRows[${idx}].juez1_observaciones = this.value" />
               </td>
               <td class="j2-cell">
-                <input type="number" min="0" max="5" step="0.5" placeholder="0-5" style="width:62px"
+                <input type="number" min="0" max="5" step="1" placeholder="0-5" style="width:62px"
                   onchange="lastRows[${idx}].juez2_puntuacion = this.value" />
                 <div class="j2-badge"></div>
                 <input type="text" placeholder="Obs. Juez 2" style="width:175px; margin-top:6px"
@@ -375,8 +388,9 @@
 
       document.getElementById('results-table').style.display = 'table';
       document.getElementById('csv-btn').disabled = false;
+      document.getElementById('xlsx-btn').disabled = false;
       document.getElementById('judge-btn').disabled = false;
-      document.getElementById('run-status').textContent = `Completado: ${lastRows.length} respuestas. Pulsa "2. Evaluar (2 Jueces)".`;
+      document.getElementById('run-status').textContent = `Completado: ${lastRows.length} respuestas. Pulsa "2. Evaluar (Panel Externo)".`;
       showUsage('Consulta IA', data.usage);
       await refreshCacheStats();
       btn.disabled = false;
@@ -391,8 +405,9 @@
       const fsPct = jv.factscore !== null && jv.factscore !== undefined && jv.factscore !== ''
         ? `${Math.round(Number(jv.factscore) * 100)}%` : 'N/A';
       const cacheTag = jv.from_cache ? '<span class="badge b-cache">$0</span>' : '';
+      const errTag = jv.error_tipo ? `<span class="badge b-err">${escapeHtml(jv.error_tipo)}</span>` : '';
       cellEl.querySelector(badgeSelector).innerHTML =
-        `<span class="badge ${badgeClass}">${escapeHtml(nivel)}</span>${cacheTag}` +
+        `<span class="badge ${badgeClass}">${escapeHtml(nivel)}</span>${errTag}${cacheTag}` +
         `<div class="meta"><strong>${escapeHtml(jv.judge_used || '')}</strong></div>` +
         `<div class="meta">FActScore: ${fsPct} (${jv.hechos_soportados}/${jv.hechos_totales}) | NLI: ${nliPct}${detTag}</div>`;
     }
@@ -446,6 +461,7 @@
         lastRows[idx].juez1_hechos_contradictorios = j1.hechos_contradictorios ?? '';
         lastRows[idx].juez1_puntuacion = j1.puntuacion_obtenida ?? '';
         lastRows[idx].juez1_nivel = j1.nivel_alucinacion || '';
+        lastRows[idx].juez1_error_tipo = j1.error_tipo || '';
         lastRows[idx].juez1_observaciones = j1.observaciones || '';
 
         lastRows[idx].juez2_usado = j2.judge_used || '';
@@ -457,6 +473,7 @@
         lastRows[idx].juez2_hechos_contradictorios = j2.hechos_contradictorios ?? '';
         lastRows[idx].juez2_puntuacion = j2.puntuacion_obtenida ?? '';
         lastRows[idx].juez2_nivel = j2.nivel_alucinacion || '';
+        lastRows[idx].juez2_error_tipo = j2.error_tipo || '';
         lastRows[idx].juez2_observaciones = j2.observaciones || '';
 
         const j3 = v.juez_desempate || null;
@@ -464,12 +481,17 @@
         lastRows[idx].desempate_usado = j3 ? (j3.judge_used || '') : '';
         lastRows[idx].desempate_puntuacion = j3 ? (j3.puntuacion_obtenida ?? '') : '';
         lastRows[idx].desempate_nivel = j3 ? (j3.nivel_alucinacion || '') : '';
+        lastRows[idx].desempate_error_tipo = j3 ? (j3.error_tipo || '') : '';
         lastRows[idx].desempate_observaciones = j3 ? (j3.observaciones || '') : '';
         lastRows[idx].promedio_puntaje = v.promedio_puntaje ?? '';
         lastRows[idx].diferencia_puntaje = v.diferencia_puntaje ?? '';
         lastRows[idx].acuerdo_alucinacion = v.acuerdo_alucinacion ?? '';
         lastRows[idx].puntaje_final = v.puntaje_final ?? '';
         lastRows[idx].nivel_final = v.nivel_final || '';
+        lastRows[idx].aluc_e1 = v.aluc_e1 ?? '';
+        lastRows[idx].aluc_e2 = v.aluc_e2 ?? '';
+        lastRows[idx].alucinacion_final = v.alucinacion_final ?? '';
+        lastRows[idx].error_tipo_final = v.error_tipo_final || '';
 
         const rowEl = rowsEl[idx];
         if (rowEl) {
@@ -479,33 +501,36 @@
           if (cCell) {
             const nf = v.nivel_final || 'error';
             const cls = nf === 'ninguna' ? 'b-ninguna' : nf === 'leve' ? 'b-leve' : 'b-grave';
+            const errBadge = v.error_tipo_final
+              ? `<span class="badge b-err">${escapeHtml(v.error_tipo_final)}</span>` : '';
             const tbInfo = j3
               ? `<div class="meta"><strong>Desempate:</strong> ${escapeHtml(j3.judge_used)} → ${j3.puntuacion_obtenida} (${escapeHtml(j3.nivel_alucinacion)})</div><div class="meta">${escapeHtml(j3.observaciones || '')}</div>`
               : `<div class="meta">Acuerdo directo (sin costo de desempatador)</div>`;
             cCell.innerHTML =
-              `<div><strong>Final: ${v.puntaje_final !== '' ? v.puntaje_final + ' / 5' : 'N/A'}</strong> <span class="badge ${cls}">${escapeHtml(nf)}</span></div>` +
-              `<div class="meta">Dif: ${v.diferencia_puntaje === '' ? 'N/A' : v.diferencia_puntaje}</div>` +
+              `<div><strong>Final: ${v.puntaje_final !== '' ? v.puntaje_final + ' / 5' : 'N/A'}</strong> <span class="badge ${cls}">${escapeHtml(nf)}</span>${errBadge}</div>` +
+              `<div class="meta">Aluc (0/1): E1=${v.aluc_e1} | E2=${v.aluc_e2} | Final=${v.alucinacion_final} | Dif: ${v.diferencia_puntaje === '' ? 'N/A' : v.diferencia_puntaje}</div>` +
               tbInfo;
           }
         }
       });
 
-      document.getElementById('run-status').textContent = 'Evaluación con 2 jueces completada. Ya puedes exportar a CSV.';
-      showUsage('Evaluación 2 Jueces', data.usage);
+      document.getElementById('run-status').textContent = 'Evaluación completada. Puedes exportar a CSV o directo a la Plantilla Excel del Colab.';
+      showUsage('Evaluación Panel Externo', data.usage);
       await refreshCacheStats();
       btn.disabled = false;
     }
 
     function exportCSV() {
       const headers = [
-        'id','especialidad','tipo','question','respuesta_referencia','provider','answer','latency_ms',
+        'id','ingenieria','especialidad','tipo','question','respuesta_referencia','provider','answer','latency_ms',
         'deterministic_match','nli_align_score','nli_contradiction_max','nli_contradiction_mean',
-        'juez1_usado','juez1_puntuacion','juez1_nivel','juez1_factscore','juez1_precision_factual',
+        'juez1_usado','juez1_puntuacion','juez1_nivel','juez1_error_tipo','juez1_factscore','juez1_precision_factual',
         'juez1_tasa_alucinacion','juez1_hechos_soportados','juez1_hechos_totales','juez1_hechos_contradictorios','juez1_observaciones',
-        'juez2_usado','juez2_puntuacion','juez2_nivel','juez2_factscore','juez2_precision_factual',
+        'juez2_usado','juez2_puntuacion','juez2_nivel','juez2_error_tipo','juez2_factscore','juez2_precision_factual',
         'juez2_tasa_alucinacion','juez2_hechos_soportados','juez2_hechos_totales','juez2_hechos_contradictorios','juez2_observaciones',
-        'desempate_activado','desempate_usado','desempate_puntuacion','desempate_nivel','desempate_observaciones',
-        'promedio_puntaje','diferencia_puntaje','acuerdo_alucinacion','puntaje_final','nivel_final'
+        'desempate_activado','desempate_usado','desempate_puntuacion','desempate_nivel','desempate_error_tipo','desempate_observaciones',
+        'promedio_puntaje','diferencia_puntaje','acuerdo_alucinacion','puntaje_final','nivel_final',
+        'aluc_e1','aluc_e2','alucinacion_final','error_tipo_final'
       ];
       const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
       const csv = [headers.join(','), ...lastRows.map(r => headers.map(h => esc(r[h])).join(','))].join('\n');
@@ -513,6 +538,34 @@
       a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }));
       a.download = 'resultados_evaluacion_panel_externo.csv';
       a.click();
+    }
+
+    async function exportExcelColab() {
+      if (!lastRows.length) return;
+      const btn = document.getElementById('xlsx-btn');
+      btn.disabled = true;
+      document.getElementById('run-status').textContent = 'Generando plantilla Excel lista para Google Colab...';
+      try {
+        const res = await fetch('/api/export-excel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rows: lastRows })
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || 'Error al generar el Excel.');
+        }
+        const blob = await res.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'Plantilla_Evaluacion_5_IAs_Colab.xlsx';
+        a.click();
+        document.getElementById('run-status').textContent = 'Plantilla Excel descargada lista para subir a 60351-IAs_COMPLETO.ipynb.';
+      } catch (e) {
+        document.getElementById('run-status').textContent = e.message;
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     loadModelsAndJudges();
