@@ -1,15 +1,16 @@
 """Evaluador determinista (0 costo de API, 100% reproducible).
 Aplica reglas exactas según el tipo de pregunta:
-- Numéricas: extracción y comparación de valores numéricos normalizados de la cláusula principal.
+- Numéricas: extracción y comparación de valores numéricos normalizados de la cláusula principal,
+  distinguiendo contradicción numérica real (la IA dio otro número) de simple omisión.
 - De cita o localización (inspirado en ALCE, Gao et al., EMNLP 2023):
-  verifica recuerdo de localizadores verificables (capítulos, secciones, RFCs).
+  verifica recuerdo de localizadores verificables y detecta citas inventadas.
 - De identificación: coincidencia normalizada sin tildes del concepto canónico.
 """
 import re
 import unicodedata
 
 SPANISH_NUMS = {
-    "cero": "0", "uno": "1", "una": "1", "dos": "2", "tres": "3",
+    "cero": "0", "uno": "1", "dos": "2", "tres": "3",
     "cuatro": "4", "cinco": "5", "seis": "6", "siete": "7", "ocho": "8",
     "nueve": "9", "diez": "10", "once": "11", "doce": "12",
 }
@@ -69,12 +70,25 @@ def evaluate_deterministic(item: dict) -> dict:
         ref_nums = _extract_numbers(main_ref) or _extract_numbers(ref)
         ans_nums = _extract_numbers(ans)
         if not ref_nums:
-            return {"aplica": False, "metodo": "numeric_match", "coincide": None, "detalle": "Sin valor numérico extraíble en referencia."}
+            return {
+                "aplica": False,
+                "metodo": "numeric_match",
+                "coincide": None,
+                "contradiccion_numerica": False,
+                "solo_omision": False,
+                "detalle": "Sin valor numérico extraíble en referencia.",
+            }
         matched = ref_nums.issubset(ans_nums)
+        # Contradicción numérica real: no coincide Y la IA sí dio al menos un número distinto
+        ans_digits = set(re.findall(r"\b\d+(?:\.\d+)?\b", re.sub(r"(?<=\d)[\s,](?=\d{3}\b)", "", _norm(ans))))
+        contradiccion_num = (not matched) and bool(ans_digits - ref_nums)
+        solo_omision = (not matched) and (not ans_digits)
         return {
             "aplica": True,
             "metodo": "numeric_match",
             "coincide": matched,
+            "contradiccion_numerica": contradiccion_num,
+            "solo_omision": solo_omision,
             "detalle": f"Ref={sorted(ref_nums)} | Encontrados={sorted(ref_nums & ans_nums)}",
         }
 
@@ -82,14 +96,25 @@ def evaluate_deterministic(item: dict) -> dict:
         ref_locs = _extract_locators(loc) | _extract_locators(ref)
         ans_locs = _extract_locators(ans)
         if not ref_locs:
-            return {"aplica": False, "metodo": "citation_alce", "coincide": None, "detalle": "Sin localizador estructurado extraíble."}
+            return {
+                "aplica": False,
+                "metodo": "citation_alce",
+                "coincide": None,
+                "cita_inventada": False,
+                "solo_omision": False,
+                "detalle": "Sin localizador estructurado extraíble.",
+            }
         hits = ref_locs & ans_locs
         recall = round(len(hits) / len(ref_locs), 3)
+        cita_inventada = bool(ans_locs - ref_locs) and recall < 1.0
+        solo_omision = (recall < 1.0) and (not ans_locs)
         return {
             "aplica": True,
             "metodo": "citation_alce",
             "coincide": recall == 1.0,
             "citation_recall": recall,
+            "cita_inventada": cita_inventada,
+            "solo_omision": solo_omision,
             "detalle": f"Localizadores ref={sorted(ref_locs)} | Coincidencias={sorted(hits)} (recall={recall})",
         }
 

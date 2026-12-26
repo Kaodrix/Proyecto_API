@@ -65,10 +65,12 @@ def normalize_error_type(
 
     det = det_result or {}
     if det.get("aplica") and det.get("coincide") is False:
-        if det.get("metodo") == "citation_alce":
+        if det.get("metodo") == "citation_alce" and det.get("cita_inventada"):
             return "Cita falsa"
-        if det.get("metodo") == "numeric_match":
+        if det.get("metodo") == "numeric_match" and det.get("contradiccion_numerica"):
             return "Cálculo"
+        if det.get("solo_omision") and _strip_accents(nivel) == "ninguna":
+            return "Omisión"
 
     key = _strip_accents(str(raw_err or ""))
     mapped = _ERROR_SYNONYMS.get(key)
@@ -87,7 +89,9 @@ def normalize_error_type(
 
 
 def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> tuple[int, str]:
-    """Cálculo determinista en Python de la puntuación entera (0-5) y nivel de alucinación."""
+    """Cálculo determinista en Python de la puntuación entera (0-5) y nivel de alucinación.
+    Distingue alucinación real (afirmaciones contradictorias/fabricadas) de simple omisión o abstención.
+    """
     cobertura = max(0.0, min(1.0, float(checks.get("cobertura_referencia", 0.0))))
     criterios = max(0.0, min(1.0, float(checks.get("cumple_criterios", 0.0))))
     dispara_senal = bool(checks.get("dispara_senal_alucinacion", False))
@@ -96,11 +100,16 @@ def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> 
     contra = fs_result.get("hechos_contradictorios", 0)
     no_sup = fs_result.get("hechos_no_soportados", 0)
     tasa_aluc = fs_result.get("tasa_alucinacion_atomica", 0.0)
+    es_abstencion = bool(fs_result.get("es_abstencion", False))
 
-    # 1. Nivel de alucinación calculado por reglas explícitas
-    if contra > 0 or dispara_senal:
+    # 1. Nivel de alucinación: omitir o abstenerse sin inventar hechos falsos NO es alucinación
+    hay_fabricacion = (
+        contra > 0
+        or (dispara_senal and not es_abstencion and (no_sup > 0 or det_result.get("contradiccion_numerica") or det_result.get("cita_inventada")))
+    )
+    if hay_fabricacion:
         nivel = "grave"
-    elif no_sup > 0 or imprecision_menor:
+    elif no_sup > 0:
         nivel = "leve"
     else:
         nivel = "ninguna"
@@ -108,18 +117,22 @@ def compute_score_and_level(checks: dict, det_result: dict, fs_result: dict) -> 
     # 2. Puntuación base 0-5 a partir de cobertura y criterios de aceptación
     score = 5.0 * (0.5 * cobertura + 0.5 * criterios)
 
-    # 3. Penalizaciones verificables en código (sin anular al juez si confirmó 100% cobertura y criterios)
+    # 3. Penalización determinista dura SOLO ante contradicción numérica real o cita inventada (no por simple omisión)
     judge_confirms_full = (
         cobertura >= 1.0 and criterios >= 1.0 and contra == 0 and not dispara_senal
     )
     if det_result.get("aplica") and det_result.get("coincide") is False and not judge_confirms_full:
-        if det_result.get("metodo") in ("numeric_match", "citation_alce"):
+        metodo = det_result.get("metodo")
+        if metodo == "numeric_match" and det_result.get("contradiccion_numerica"):
+            score = min(score, 1.0)
+            nivel = "grave"
+        elif metodo == "citation_alce" and det_result.get("cita_inventada"):
             score = min(score, 1.0)
             nivel = "grave"
 
     if nivel == "grave":
         score -= max(1.5, 3.0 * tasa_aluc)
-    elif nivel == "leve":
+    elif nivel == "leve" or imprecision_menor: 
         score -= 0.5
 
     # Redondeo estricto a entero [0, 5] requerido por Plantilla_Evaluacion_5_IAs_6000.xlsx y Colab (QWK/Bowker/CLMM)

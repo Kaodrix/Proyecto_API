@@ -17,7 +17,7 @@ MAX_ANSWER_TOKENS = int(os.getenv("MAX_ANSWER_TOKENS", "500"))
 PLAIN_TEXT_INSTRUCTION = (
     "Responde de forma precisa, concisa y únicamente en texto plano estándar. "
     "No uses LaTeX (\\(...\\), \\[...\\], \\mathbf) ni Markdown (sin asteriscos, encabezados ni bloques de código). "
-    "Escribe fórmulas y números de forma simple (ej.: n^2 = 10000, O(n^2))."
+    "Escribe fórmulas y números de forma simple (ej.: n^2 = 10000, O(n^2)) e incluye siempre las unidades físicas en respuestas numéricas (ej.: 22.5 kN·m)."
 )
 
 

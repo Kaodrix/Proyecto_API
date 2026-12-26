@@ -196,7 +196,7 @@ async def call_judge_json(
 
     client = AsyncOpenAI(api_key=api_key, base_url=cfg["base_url"])
     model_name = cfg["default_model"]
-    max_tokens = max(max_output_tokens, 2048 if cfg.get("reasoning_effort") else 800)
+    max_tokens = max(max_output_tokens, 3072 if cfg.get("reasoning_effort") else 800)
     last_err = None
 
     for attempt in range(3):
