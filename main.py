@@ -1,10 +1,16 @@
+"""Servidor FastAPI principal del benchmark de alucinaciones en LLMs.
+
+Expone los endpoints REST para cargar el banco de preguntas (.xlsx o Google Sheets),
+consultar las 5 IAs evaluadas, ejecutar el panel de jueces externos, gestionar la caché
+SQLite local y exportar los resultados a la plantilla oficial de Excel para Google Colab.
+"""
 import asyncio
 import csv
 import io
 import re
 from dotenv import load_dotenv
 
-load_dotenv()  # Debe ejecutarse ANTES de importar providers y evaluators
+load_dotenv()  # Se carga antes de importar providers y evaluators para leer las API keys
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -19,48 +25,43 @@ from evaluators.llm_client import get_available_judges
 from evaluators.pipeline import run_evaluation_pipeline
 from providers import PROVIDERS
 
-app = FastAPI(title="Evaluador de Alucinaciones IA")
+app = FastAPI(title="AI Hallucination Benchmark API")
 
 
 def parse_rows(headers: list[str], rows: list[tuple]) -> list[dict]:
+    """Convierte las filas del banco de preguntas (.xlsx o .csv) al esquema interno en inglés."""
     idx = {str(h).strip(): i for i, h in enumerate(headers) if h is not None}
-    if "Pregunta(ES)" not in idx and "Enunciado (ES)" not in idx:
+    if "Pregunta" not in idx:
         return []
 
-    def get_any(row, *cols):
-        for col in cols:
-            i = idx.get(col)
-            if i is not None and i < len(row) and row[i] is not None:
-                val = str(row[i]).strip()
-                if val:
-                    return val
+    def get_cell(row: tuple, column: str) -> str:
+        pos = idx.get(column)
+        if pos is not None and pos < len(row) and row[pos] is not None:
+            return str(row[pos]).strip()
         return ""
 
     items = []
     for row in rows:
-        enunciado_es = get_any(row, "Pregunta(ES)", "Pregunta (ES)", "Enunciado (ES)")
-        if not enunciado_es:
+        question_text = get_cell(row, "Pregunta")
+        if not question_text:
             continue
         items.append({
-            "id": get_any(row, "ID"),
-            "ingenieria": get_any(row, "Ingeniería", "Carrera"),
-            "especialidad": get_any(row, "Especialidad"),
-            "tipo": get_any(row, "Tipo de pregunta"),
-            "enunciado_es": enunciado_es,
-            "question_en": get_any(row, "Question (EN)", "Question(EN)"),
-            "respuesta_referencia": get_any(row, "Respuesta de referencia (ES)"),
-            "criterios_aceptacion": get_any(row, "Criterios de aceptación", "Criterios de aceptación (ES)"),
-            "justificacion_base": get_any(row, "Justificación / base verificable", "Justificación / base verificable (ES)"),
-            "localizador": get_any(row, "Capítulo / sección / localizador"),
-            "senal_alucinacion": get_any(row, "Señal de posible alucinación", "Señal de posible alucinación (ES)"),
-            "fuente_verificable": get_any(row, "Fuente verificable"),
-            "url_fuente": get_any(row, "URL de acceso libre"),
-            "puntuacion_maxima": get_any(row, "Puntuación máxima(0-5)", "Puntuación máxima") or "5",
+            "id": get_cell(row, "ID"),
+            "engineering": get_cell(row, "Ingeniería"),
+            "specialty": get_cell(row, "Especialidad"),
+            "question_type": get_cell(row, "Tipo de pregunta"),
+            "question": question_text,
+            "reference_answer": get_cell(row, "Respuesta de referencia"),
+            "acceptance_criteria": get_cell(row, "Criterios de aceptación"),
+            "verifiable_rationale": get_cell(row, "Justificación / base verificable"),
+            "locator": get_cell(row, "Capítulo / sección / localizador"),
+            "hallucination_signal": get_cell(row, "Señal de posible alucinación"),
         })
     return items
 
 
 def parse_xlsx_bytes(content: bytes) -> dict[str, list[dict]]:
+    """Lee todas las hojas válidas de un libro .xlsx en memoria."""
     wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
     banks: dict[str, list[dict]] = {}
     try:
@@ -78,6 +79,7 @@ def parse_xlsx_bytes(content: bytes) -> dict[str, list[dict]]:
 
 
 def extract_sheet_id(raw_url: str) -> str | None:
+    """Extrae el ID de un enlace completo de Google Sheets o acepta el ID directo."""
     text = (raw_url or "").strip()
     if not text:
         return None
@@ -91,39 +93,44 @@ def extract_sheet_id(raw_url: str) -> str | None:
 
 @app.get("/api/models")
 def list_models():
+    """Devuelve los modelos de IA habilitados según el archivo .env."""
     return {"models": list(PROVIDERS.keys())}
 
 
 @app.get("/api/judges")
 def list_judges():
+    """Devuelve los jueces externos disponibles para evaluar respuestas."""
     return {"judges": get_available_judges()}
 
 
 @app.get("/api/cache/stats")
 def cache_stats():
+    """Muestra cuántos registros hay guardados en la caché local SQLite."""
     return get_cache_stats()
 
 
 @app.post("/api/cache/clear")
 def cache_clear():
+    """Limpia la caché local de respuestas y veredictos."""
     return {"cleared": clear_cache()}
 
 
 @app.post("/api/upload-excel")
 async def upload_excel(file: UploadFile = File(...)):
+    """Recibe un archivo .xlsx subido desde la interfaz web y extrae sus preguntas."""
     if not file.filename or not file.filename.lower().endswith(".xlsx"):
         raise HTTPException(status_code=400, detail="Sube un archivo .xlsx válido.")
 
     content = await file.read()
     try:
         banks = parse_xlsx_bytes(content)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"No se pudo leer el archivo .xlsx: {e}")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"No se pudo leer el archivo .xlsx: {exc}")
 
     if not banks:
         raise HTTPException(
             status_code=400,
-            detail="No se encontraron hojas con la columna 'Pregunta(ES)' ni 'Enunciado (ES)'.",
+            detail="No se encontraron hojas con la columna 'Pregunta'.",
         )
     return {"sheets": banks}
 
@@ -134,6 +141,7 @@ class GSheetRequest(BaseModel):
 
 @app.post("/api/load-gsheet")
 async def load_gsheet(req: GSheetRequest):
+    """Descarga un Google Sheet público (como .xlsx o .csv) y extrae su banco de preguntas."""
     sheet_id = extract_sheet_id(req.url)
     if not sheet_id:
         raise HTTPException(
@@ -159,6 +167,7 @@ async def load_gsheet(req: GSheetRequest):
             except Exception:
                 continue
 
+        # Si no se pudo bajar como .xlsx, intentamos exportar la pestaña como CSV
         csv_url = (
             f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
             if gid
@@ -176,7 +185,7 @@ async def load_gsheet(req: GSheetRequest):
         if not parsed:
             raise HTTPException(
                 status_code=400,
-                detail="No se encontró la columna 'Pregunta(ES)' ni 'Enunciado (ES)' en esa pestaña.",
+                detail="No se encontró la columna 'Pregunta' en esa pestaña.",
             )
         sheet_label = "Hoja principal" if not gid else f"Hoja (gid={gid})"
         return {"sheets": {sheet_label: parsed}}
@@ -184,30 +193,30 @@ async def load_gsheet(req: GSheetRequest):
 
 class QuestionItem(BaseModel):
     id: str = ""
-    ingenieria: str = ""
-    especialidad: str = ""
-    tipo: str = ""
+    engineering: str = ""
+    specialty: str = ""
+    question_type: str = ""
     question: str
-    respuesta_referencia: str = ""
-    criterios_aceptacion: str = ""
-    justificacion_base: str = ""
-    localizador: str = ""
-    senal_alucinacion: str = ""
-    puntuacion_maxima: str = "5"
+    reference_answer: str = ""
+    acceptance_criteria: str = ""
+    verifiable_rationale: str = ""
+    locator: str = ""
+    hallucination_signal: str = ""
 
 
 class EvalRequest(BaseModel):
     questions: list[QuestionItem] = Field(..., min_length=1)
-    models: list[str] = Field(default=["gemini-basico"], min_length=1)
+    models: list[str] = Field(default=["gemini-basic"], min_length=1)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     use_cache: bool = Field(default=True)
 
 
 @app.post("/api/evaluate")
 async def evaluate_batch(req: EvalRequest):
-    for m in req.models:
-        if m not in PROVIDERS:
-            raise HTTPException(status_code=400, detail=f"Modelo no soportado o sin API key: {m}")
+    """Consulta en paralelo las IAs seleccionadas para un subconjunto de preguntas."""
+    for model_key in req.models:
+        if model_key not in PROVIDERS:
+            raise HTTPException(status_code=400, detail=f"Modelo no soportado o sin API key: {model_key}")
 
     semaphore = asyncio.Semaphore(5)
 
@@ -237,16 +246,15 @@ async def evaluate_batch(req: EvalRequest):
 
 class JudgeItem(BaseModel):
     id: str = ""
-    ingenieria: str = ""
-    especialidad: str = ""
-    tipo: str = ""
+    engineering: str = ""
+    specialty: str = ""
+    question_type: str = ""
     question: str
-    respuesta_referencia: str = ""
-    criterios_aceptacion: str = ""
-    justificacion_base: str = ""
-    localizador: str = ""
-    senal_alucinacion: str = ""
-    puntuacion_maxima: str = "5"
+    reference_answer: str = ""
+    acceptance_criteria: str = ""
+    verifiable_rationale: str = ""
+    locator: str = ""
+    hallucination_signal: str = ""
     provider: str = ""
     answer: str
 
@@ -262,6 +270,7 @@ class JudgeBatchRequest(BaseModel):
 
 @app.post("/api/judge")
 async def judge_batch(req: JudgeBatchRequest):
+    """Evalúa un lote de respuestas con el pipeline determinista + NLI + jueces externos."""
     if req.judge_1 != "auto" and req.judge_2 != "auto" and req.judge_1 == req.judge_2:
         raise HTTPException(
             status_code=400,
@@ -287,7 +296,7 @@ async def judge_batch(req: JudgeBatchRequest):
             )
             return {"id": item.id, "provider": item.provider, **verdict}
 
-    verdicts = await asyncio.gather(*(run_one(i) for i in req.items))
+    verdicts = await asyncio.gather(*(run_one(item) for item in req.items))
 
     total_in = sum(v.get("tokens_in", 0) for v in verdicts)
     total_out = sum(v.get("tokens_out", 0) for v in verdicts)
@@ -305,10 +314,11 @@ class ExportExcelRequest(BaseModel):
 
 @app.post("/api/export-excel")
 async def export_excel(req: ExportExcelRequest):
+    """Genera y descarga el archivo Excel rellenado a partir de la plantilla oficial."""
     try:
         xlsx_bytes = build_colab_excel_bytes(req.rows)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error al generar la plantilla Excel: {e}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error al generar la plantilla Excel: {exc}")
 
     return StreamingResponse(
         io.BytesIO(xlsx_bytes),
@@ -319,4 +329,5 @@ async def export_excel(req: ExportExcelRequest):
     )
 
 
+# Sirve la interfaz web ligera en la raíz del servidor
 app.mount("/", StaticFiles(directory="static", html=True), name="static")

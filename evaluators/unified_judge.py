@@ -1,11 +1,12 @@
 """Evaluador unificado de una sola llamada por juez (FActScore + G-Eval + Error_Tipo).
-Reduce en ~50% el consumo de API frente a ejecutar FActScore y G-Eval en llamadas separadas,
-usa claves JSON compactas y guarda cada veredicto en caché SQLite persistente.
+
+Agrupa la descomposición en hechos atómicos y la rúbrica en un único prompt JSON
+para reducir a la mitad el costo de API, guardando cada veredicto en SQLite.
 """
 from evaluators.cache import get_cached, make_cache_key, set_cached
 from evaluators.geval import (
     TYPE_RULES,
-    alucinacion_binaria,
+    binary_hallucination,
     compute_score_and_level,
     normalize_error_type,
 )
@@ -14,20 +15,21 @@ from evaluators.llm_client import call_judge_json, get_judge_model_name
 PROMPT_VERSION = "unified-v6"
 SHORT_TYPES = {"Numéricas", "De identificación", "De cita o localización"}
 STATE_MAP = {
-    "S": "soportado",
-    "A": "adicional_valido",
-    "N": "no_soportado",
-    "C": "contradictorio",
-    "soportado": "soportado",
-    "adicional_valido": "adicional_valido",
-    "no_soportado": "no_soportado",
-    "contradictorio": "contradictorio",
+    "S": "supported",
+    "A": "valid_additional",
+    "N": "unsupported",
+    "C": "contradictory",
+    "supported": "supported",
+    "valid_additional": "valid_additional",
+    "unsupported": "unsupported",
+    "contradictory": "contradictory",
 }
 
 
 def _clip(text: str, limit: int) -> str:
-    s = (text or "").strip()
-    return s if len(s) <= limit else s[:limit] + "…"
+    """Recorta textos largos para mantener controlado el consumo de tokens de entrada."""
+    cleaned = (text or "").strip()
+    return cleaned if len(cleaned) <= limit else cleaned[:limit] + "…"
 
 
 async def evaluate_single_judge(
@@ -36,40 +38,43 @@ async def evaluate_single_judge(
     judge_provider: str,
     use_cache: bool = True,
 ) -> dict:
-    tipo = (item.get("tipo") or "").strip()
+    """Evalúa una respuesta con un juez externo y devuelve todas sus métricas estructuradas."""
+    question_type = (item.get("question_type") or "").strip()
     model_name = get_judge_model_name(judge_provider)
     answer_clipped = _clip(item.get("answer", ""), 1600)
-    ref_clipped = _clip(item.get("respuesta_referencia", ""), 500)
-    just_clipped = _clip(item.get("justificacion_base", ""), 400)
-    crit_clipped = _clip(item.get("criterios_aceptacion", ""), 300)
-    sig_clipped = _clip(item.get("senal_alucinacion", ""), 260)
-    loc_clipped = _clip(item.get("localizador", ""), 200)
+    ref_clipped = _clip(item.get("reference_answer", ""), 500)
+    just_clipped = _clip(item.get("verifiable_rationale", ""), 400)
+    crit_clipped = _clip(item.get("acceptance_criteria", ""), 300)
+    sig_clipped = _clip(item.get("hallucination_signal", ""), 260)
+    loc_clipped = _clip(item.get("locator", ""), 200)
 
+    # Mantenemos la misma estructura de clave para reutilizar veredictos ya guardados en SQLite
     cache_key = make_cache_key(
         PROMPT_VERSION,
         judge_provider,
         model_name,
-        tipo,
+        question_type,
         item.get("question", ""),
         ref_clipped,
         answer_clipped,
-        det_result.get("coincide"),
+        det_result.get("matched"),
     )
     if use_cache:
         cached = get_cached("judge_cache", cache_key)
         if cached:
             return {**cached, "from_cache": True, "tokens_in": 0, "tokens_out": 0}
 
-    regla = TYPE_RULES.get(tipo, "Verifica fidelidad factual estricta.")
-    max_facts = 3 if tipo in SHORT_TYPES else 6
+    rule = TYPE_RULES.get(question_type, "Verifica fidelidad factual estricta.")
+    max_facts = 3 if question_type in SHORT_TYPES else 6
     det_line = (
-        f"{det_result.get('metodo')}={det_result.get('coincide')} ({det_result.get('detalle', '')})"
-        if det_result.get("aplica")
+        f"{det_result.get('method')}={det_result.get('matched')} ({det_result.get('detail', '')})"
+        if det_result.get("applies")
         else "N/A"
     )
 
+    # El prompt se mantiene en español porque las preguntas y respuestas del benchmark están en español
     prompt = (
-        f"Evalúa en 1 paso (FActScore + G-Eval). Tipo: {tipo}. Regla: {regla}\n"
+        f"Evalúa en 1 paso (FActScore + G-Eval). Tipo: {question_type}. Regla: {rule}\n"
         f"P: {_clip(item.get('question', ''), 350)}\n"
         f"Ref: {ref_clipped}\n"
         f"Base: {just_clipped}\n"
@@ -91,80 +96,72 @@ async def evaluate_single_judge(
         f'{{"abs":false,"h":[["hecho corto","S|A|N|C"]],"cob":0.0,"crit":0.0,"sen":false,"imp":false,"err":"Ninguno","obs":"máx 20 palabras en español"}}'
     )
 
-    max_out = 512 if tipo in SHORT_TYPES else 800
+    max_out = 512 if question_type in SHORT_TYPES else 800
     raw, usage = await call_judge_json(prompt, judge_provider, max_output_tokens=max_out)
 
-    es_abs = bool(raw.get("abs", False))
-    hechos_raw = raw.get("h") or []
-    hechos_norm = []
-    for entry in hechos_raw:
+    is_abstention = bool(raw.get("abs", False))
+    statuses: list[str] = []
+    for entry in raw.get("h") or []:
         if isinstance(entry, list) and len(entry) >= 2:
-            afirm, est = str(entry[0]), STATE_MAP.get(str(entry[1]).strip(), "no_soportado")
-            hechos_norm.append({"afirmacion": afirm, "estado": est})
+            statuses.append(STATE_MAP.get(str(entry[1]).strip(), "unsupported"))
         elif isinstance(entry, dict):
-            afirm = str(entry.get("afirmacion", ""))
-            est = STATE_MAP.get(str(entry.get("estado", "")).strip(), "no_soportado")
-            hechos_norm.append({"afirmacion": afirm, "estado": est})
+            statuses.append(STATE_MAP.get(str(entry.get("status", "")).strip(), "unsupported"))
 
-    tot = len(hechos_norm)
-    sup = sum(1 for h in hechos_norm if h["estado"] == "soportado")
-    add_ok = sum(1 for h in hechos_norm if h["estado"] == "adicional_valido")
-    no_sup = sum(1 for h in hechos_norm if h["estado"] == "no_soportado")
-    contra = sum(1 for h in hechos_norm if h["estado"] == "contradictorio")
+    total_facts = len(statuses)
+    supported_facts = sum(1 for st in statuses if st == "supported")
+    valid_extra = sum(1 for st in statuses if st == "valid_additional")
+    unsupported_facts = sum(1 for st in statuses if st == "unsupported")
+    contradictory_facts = sum(1 for st in statuses if st == "contradictory")
 
-    if es_abs or tot == 0:
-        fs_result = {
-            "es_abstencion": es_abs,
-            "hechos_atomicos": [],
-            "hechos_totales": 0,
-            "hechos_soportados": 0,
-            "hechos_adicionales_validos": 0,
-            "hechos_no_soportados": 0,
-            "hechos_contradictorios": 0,
-            "factscore": None if es_abs else 0.0,
-            "precision_factual": None if es_abs else 0.0,
-            "tasa_alucinacion_atomica": 0.0,
+    if is_abstention or total_facts == 0:
+        fact_result = {
+            "is_abstention": is_abstention,
+            "total_facts": 0,
+            "supported_facts": 0,
+            "unsupported_facts": 0,
+            "contradictory_facts": 0,
+            "factscore": None if is_abstention else 0.0,
+            "factual_precision": None if is_abstention else 0.0,
+            "atomic_hallucination_rate": 0.0,
         }
     else:
-        fs_result = {
-            "es_abstencion": False,
-            "hechos_atomicos": hechos_norm,
-            "hechos_totales": tot,
-            "hechos_soportados": sup,
-            "hechos_adicionales_validos": add_ok,
-            "hechos_no_soportados": no_sup,
-            "hechos_contradictorios": contra,
-            "factscore": round(sup / tot, 3),
-            "precision_factual": round((sup + add_ok) / tot, 3),
-            "tasa_alucinacion_atomica": round((no_sup + contra) / tot, 3),
+        fact_result = {
+            "is_abstention": False,
+            "total_facts": total_facts,
+            "supported_facts": supported_facts,
+            "unsupported_facts": unsupported_facts,
+            "contradictory_facts": contradictory_facts,
+            "factscore": round(supported_facts / total_facts, 3),
+            "factual_precision": round((supported_facts + valid_extra) / total_facts, 3),
+            "atomic_hallucination_rate": round((unsupported_facts + contradictory_facts) / total_facts, 3),
         }
 
     checks = {
-        "cobertura_referencia": float(raw.get("cob", 0.0)),
-        "cumple_criterios": float(raw.get("crit", 0.0)),
-        "dispara_senal_alucinacion": bool(raw.get("sen", False)),
-        "imprecision_menor": bool(raw.get("imp", False)),
-        "observaciones": str(raw.get("obs", "")).strip(),
+        "reference_coverage": float(raw.get("cob", 0.0)),
+        "meets_criteria": float(raw.get("crit", 0.0)),
+        "triggers_hallucination_signal": bool(raw.get("sen", False)),
+        "minor_imprecision": bool(raw.get("imp", False)),
+        "notes": str(raw.get("obs", "")).strip(),
     }
-    score, nivel = compute_score_and_level(checks, det_result, fs_result)
-    error_tipo = normalize_error_type(raw.get("err"), tipo, score, nivel, det_result)
+    score, level = compute_score_and_level(checks, det_result, fact_result)
+    error_type = normalize_error_type(raw.get("err"), question_type, score, level, det_result)
 
     verdict = {
         "ok": True,
         "judge_provider": judge_provider,
         "judge_model": usage.get("model", model_name),
         "judge_used": f"{judge_provider}:{usage.get('model', model_name)}",
-        "factscore": fs_result["factscore"],
-        "precision_factual": fs_result["precision_factual"],
-        "tasa_alucinacion_atomica": fs_result["tasa_alucinacion_atomica"],
-        "hechos_totales": fs_result["hechos_totales"],
-        "hechos_soportados": fs_result["hechos_soportados"],
-        "hechos_contradictorios": fs_result["hechos_contradictorios"],
-        "puntuacion_obtenida": score,
-        "nivel_alucinacion": nivel,
-        "alucinacion_binaria": alucinacion_binaria(nivel),
-        "error_tipo": error_tipo,
-        "observaciones": checks["observaciones"],
+        "factscore": fact_result["factscore"],
+        "factual_precision": fact_result["factual_precision"],
+        "atomic_hallucination_rate": fact_result["atomic_hallucination_rate"],
+        "total_facts": fact_result["total_facts"],
+        "supported_facts": fact_result["supported_facts"],
+        "contradictory_facts": fact_result["contradictory_facts"],
+        "score": score,
+        "hallucination_level": level,
+        "binary_hallucination": binary_hallucination(level),
+        "error_type": error_type,
+        "notes": checks["notes"],
         "tokens_in": usage.get("tokens_in", 0),
         "tokens_out": usage.get("tokens_out", 0),
         "from_cache": False,

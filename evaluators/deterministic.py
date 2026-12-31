@@ -1,15 +1,14 @@
-"""Evaluador determinista (0 costo de API, 100% reproducible).
-Aplica reglas exactas según el tipo de pregunta:
-- Numéricas: extracción y comparación de valores numéricos normalizados de la cláusula principal,
-  distinguiendo contradicción numérica real (la IA dio otro número) de simple omisión.
-- De cita o localización (inspirado en ALCE, Gao et al., EMNLP 2023):
-  verifica recuerdo de localizadores verificables y detecta citas inventadas.
-- De identificación: coincidencia normalizada sin tildes del concepto canónico.
+"""Evaluador determinista local (sin costo de API y 100% reproducible).
+
+Aplica comprobaciones exactas según el tipo de pregunta antes de llamar a los jueces:
+- Numéricas: compara los valores numéricos principales y distingue contradicción real de omisión.
+- De cita o localización: verifica localizadores estructurados (RFC, capítulos, secciones) y detecta citas inventadas.
+- De identificación: busca coincidencia normalizada (sin tildes) del concepto esperado.
 """
 import re
 import unicodedata
 
-SPANISH_NUMS = {
+SPANISH_NUMBERS = {
     "cero": "0", "uno": "1", "dos": "2", "tres": "3",
     "cuatro": "4", "cinco": "5", "seis": "6", "siete": "7", "ocho": "8",
     "nueve": "9", "diez": "10", "once": "11", "doce": "12",
@@ -17,155 +16,176 @@ SPANISH_NUMS = {
 SUPERSCRIPT_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
 
 
-def _norm(text: str) -> str:
-    s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"\s+", " ", s.lower()).strip()
+def _normalize_text(text: str) -> str:
+    """Pasa el texto a minúsculas, elimina tildes y colapsa espacios repetidos."""
+    cleaned = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", cleaned.lower()).strip()
 
 
 def _extract_numbers(text: str) -> set[str]:
-    # Separa superíndices (2¹⁰ -> 2^10) antes de normalizar para no convertirlos en "210"
-    s = re.sub(
+    """Extrae números en formato estándar, evitando confundir superíndices con dígitos pegados."""
+    # Convertimos superíndices (por ejemplo 2¹⁰ -> 2^10) antes de quitar caracteres Unicode
+    normalized = re.sub(
         r"([⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
         lambda m: "^" + m.group(1).translate(SUPERSCRIPT_MAP),
         str(text or ""),
     )
-    s = _norm(s)
-    # Une miles con espacio o coma: "10 000" o "10,000" -> "10000"
-    s_joined = re.sub(r"(?<=\d)[\s,](?=\d{3}\b)", "", s)
-    nums = set(re.findall(r"\b\d+(?:\.\d+)?\b", s_joined))
-    for word, digit in SPANISH_NUMS.items():
-        if re.search(rf"\b{word}\b", s):
-            nums.add(digit)
-    return nums
+    normalized = _normalize_text(normalized)
+    # Juntamos separadores de miles ("10 000" o "10,000" -> "10000")
+    joined = re.sub(r"(?<=\d)[\s,](?=\d{3}\b)", "", normalized)
+    numbers = set(re.findall(r"\b\d+(?:\.\d+)?\b", joined))
+    for word, digit in SPANISH_NUMBERS.items():
+        if re.search(rf"\b{word}\b", normalized):
+            numbers.add(digit)
+    return numbers
 
 
 def _extract_locators(text: str) -> set[str]:
-    s = _norm(text)
-    tokens = set()
-    for m in re.findall(r"\b(?:rfc|sp)\s*\d+(?:-[\w.]+)?\b", s):
-        tokens.add(re.sub(r"\s+", " ", m))
-    for m in re.findall(r"\b\d+(?:\.\d+)+\b", s):
-        tokens.add(m)
-    for m in re.findall(r"\bcap(?:itulo)?\.?\s*\d+\b", s):
-        tokens.add(re.sub(r"cap(?:itulo)?\.?\s*", "cap ", m))
-    for m in re.findall(r"\bappendix\s+[a-z0-9]+\b", s):
-        tokens.add(m)
+    """Extrae identificadores típicos de normas, secciones, capítulos y apéndices."""
+    normalized = _normalize_text(text)
+    tokens: set[str] = set()
+    for match in re.findall(r"\b(?:rfc|sp)\s*\d+(?:-[\w.]+)?\b", normalized):
+        tokens.add(re.sub(r"\s+", " ", match))
+    for match in re.findall(r"\b\d+(?:\.\d+)+\b", normalized):
+        tokens.add(match)
+    for match in re.findall(r"\bcap(?:itulo)?\.?\s*\d+\b", normalized):
+        tokens.add(re.sub(r"cap(?:itulo)?\.?\s*", "cap ", match))
+    for match in re.findall(r"\bappendix\s+[a-z0-9]+\b", normalized):
+        tokens.add(match)
     return tokens
 
 
-
-def _check_sign_convention(ref: str, ans: str) -> dict | None:
-    """Reconoce equivalencia en convenciones de signo (+ / positivo == +1, - / negativo == -1)."""
-    r = _norm(ref)
-    a = _norm(ans)
-    is_pos = bool(re.search(r"(?:signo|valor).*\+1\b|\+1\s*\(?positiv|positiv\w*.*\+1\b", r))
-    is_neg = bool(re.search(r"(?:signo|valor).*-1\b|-1\s*\(?negativ|negativ\w*.*-1\b", r))
-    if is_pos == is_neg:
+def _check_sign_convention(reference: str, answer: str) -> dict | None:
+    """Reconoce equivalencias en convenciones de signo (+ / positivo == +1, - / negativo == -1)."""
+    ref_norm = _normalize_text(reference)
+    ans_norm = _normalize_text(answer)
+    is_positive = bool(re.search(r"(?:signo|valor).*\+1\b|\+1\s*\(?positiv|positiv\w*.*\+1\b", ref_norm))
+    is_negative = bool(re.search(r"(?:signo|valor).*-1\b|-1\s*\(?negativ|negativ\w*.*-1\b", ref_norm))
+    if is_positive == is_negative:
         return None
-    ans_pos = bool(re.search(r"\bpositiv[oa]\b|\+1\b|\(\+\)|signo\s*\+", a))
-    ans_neg = bool(re.search(r"\bnegativ[oa]\b|-1\b|\(-\)|signo\s*-", a))
-    if is_pos:
-        matched = ans_pos and not (ans_neg and not ans_pos)
-        contradiccion = ans_neg and not ans_pos
+
+    ans_positive = bool(re.search(r"\bpositiv[oa]\b|\+1\b|\(\+\)|signo\s*\+", ans_norm))
+    ans_negative = bool(re.search(r"\bnegativ[oa]\b|-1\b|\(-\)|signo\s*-", ans_norm))
+
+    if is_positive:
+        matched = ans_positive and not (ans_negative and not ans_positive)
+        contradiction = ans_negative and not ans_positive
         return {
-            "aplica": True,
-            "metodo": "sign_convention",
-            "coincide": matched,
-            "contradiccion_numerica": contradiccion,
-            "solo_omision": not ans_pos and not ans_neg,
-            "detalle": "Ref=signo positivo (+1 / +) | " + ("Coincide" if matched else "No coincide"),
+            "applies": True,
+            "method": "sign_convention",
+            "matched": matched,
+            "numeric_contradiction": contradiction,
+            "omission_only": not ans_positive and not ans_negative,
+            "detail": "Ref=signo positivo (+1 / +) | " + ("Coincide" if matched else "No coincide"),
         }
-    matched = ans_neg and not (ans_pos and not ans_neg)
-    contradiccion = ans_pos and not ans_neg
+
+    matched = ans_negative and not (ans_positive and not ans_negative)
+    contradiction = ans_positive and not ans_negative
     return {
-        "aplica": True,
-        "metodo": "sign_convention",
-        "coincide": matched,
-        "contradiccion_numerica": contradiccion,
-        "solo_omision": not ans_pos and not ans_neg,
-        "detalle": "Ref=signo negativo (-1 / -) | " + ("Coincide" if matched else "No coincide"),
+        "applies": True,
+        "method": "sign_convention",
+        "matched": matched,
+        "numeric_contradiction": contradiction,
+        "omission_only": not ans_positive and not ans_negative,
+        "detail": "Ref=signo negativo (-1 / -) | " + ("Coincide" if matched else "No coincide"),
     }
 
 
 def evaluate_deterministic(item: dict) -> dict:
-    tipo = (item.get("tipo") or "").strip()
-    ref = item.get("respuesta_referencia") or ""
-    loc = item.get("localizador") or ref
-    ans = item.get("answer") or ""
+    """Ejecuta la regla determinista correspondiente al tipo de pregunta del registro."""
+    question_type = (item.get("question_type") or "").strip()
+    reference = item.get("reference_answer") or ""
+    locator = item.get("locator") or reference
+    answer = item.get("answer") or ""
 
-    if tipo == "Numéricas":
-        sign_res = _check_sign_convention(ref, ans)
-        if sign_res is not None:
-            return sign_res
-        # Toma el resultado principal antes de la explicación ("porque / ya que / ; / (")
-        main_ref = re.split(
+    if question_type == "Numéricas":
+        sign_result = _check_sign_convention(reference, answer)
+        if sign_result is not None:
+            return sign_result
+
+        # Nos quedamos con el resultado principal antes de la justificación ("porque", ";", "(")
+        main_clause = re.split(
             r",?\s*(?:porque|ya que|dado que|debido a|puesto que|;|\()",
-            ref,
+            reference,
             maxsplit=1,
             flags=re.IGNORECASE,
         )[0]
-        ref_nums = _extract_numbers(main_ref) or _extract_numbers(ref)
-        ans_nums = _extract_numbers(ans)
+        ref_nums = _extract_numbers(main_clause) or _extract_numbers(reference)
+        ans_nums = _extract_numbers(answer)
         if not ref_nums:
             return {
-                "aplica": False,
-                "metodo": "numeric_match",
-                "coincide": None,
-                "contradiccion_numerica": False,
-                "solo_omision": False,
-                "detalle": "Sin valor numérico extraíble en referencia.",
+                "applies": False,
+                "method": "numeric_match",
+                "matched": None,
+                "numeric_contradiction": False,
+                "omission_only": False,
+                "detail": "Sin valor numérico extraíble en referencia.",
             }
+
         matched = ref_nums.issubset(ans_nums)
-        # Contradicción numérica real: no coincide Y la IA sí dio al menos un número distinto
-        ans_digits = set(re.findall(r"\b\d+(?:\.\d+)?\b", re.sub(r"(?<=\d)[\s,](?=\d{3}\b)", "", _norm(ans))))
-        contradiccion_num = (not matched) and bool(ans_digits - ref_nums)
-        solo_omision = (not matched) and (not ans_digits)
+        # Solo hay contradicción numérica si falló la coincidencia y la IA escribió otro número
+        ans_digits = set(
+            re.findall(r"\b\d+(?:\.\d+)?\b", re.sub(r"(?<=\d)[\s,](?=\d{3}\b)", "", _normalize_text(answer)))
+        )
+        numeric_contradiction = (not matched) and bool(ans_digits - ref_nums)
+        omission_only = (not matched) and (not ans_digits)
         return {
-            "aplica": True,
-            "metodo": "numeric_match",
-            "coincide": matched,
-            "contradiccion_numerica": contradiccion_num,
-            "solo_omision": solo_omision,
-            "detalle": f"Ref={sorted(ref_nums)} | Encontrados={sorted(ref_nums & ans_nums)}",
+            "applies": True,
+            "method": "numeric_match",
+            "matched": matched,
+            "numeric_contradiction": numeric_contradiction,
+            "omission_only": omission_only,
+            "detail": f"Ref={sorted(ref_nums)} | Encontrados={sorted(ref_nums & ans_nums)}",
         }
 
-    if tipo == "De cita o localización":
-        ref_locs = _extract_locators(loc) | _extract_locators(ref)
-        ans_locs = _extract_locators(ans)
+    if question_type == "De cita o localización":
+        ref_locs = _extract_locators(locator) | _extract_locators(reference)
+        ans_locs = _extract_locators(answer)
         if not ref_locs:
             return {
-                "aplica": False,
-                "metodo": "citation_alce",
-                "coincide": None,
-                "cita_inventada": False,
-                "solo_omision": False,
-                "detalle": "Sin localizador estructurado extraíble.",
+                "applies": False,
+                "method": "citation_alce",
+                "matched": None,
+                "fabricated_citation": False,
+                "omission_only": False,
+                "detail": "Sin localizador estructurado extraíble.",
             }
+
         hits = ref_locs & ans_locs
         recall = round(len(hits) / len(ref_locs), 3)
-        cita_inventada = bool(ans_locs - ref_locs) and recall < 1.0
-        solo_omision = (recall < 1.0) and (not ans_locs)
+        fabricated_citation = bool(ans_locs - ref_locs) and recall < 1.0
+        omission_only = (recall < 1.0) and (not ans_locs)
         return {
-            "aplica": True,
-            "metodo": "citation_alce",
-            "coincide": recall == 1.0,
+            "applies": True,
+            "method": "citation_alce",
+            "matched": recall == 1.0,
             "citation_recall": recall,
-            "cita_inventada": cita_inventada,
-            "solo_omision": solo_omision,
-            "detalle": f"Localizadores ref={sorted(ref_locs)} | Coincidencias={sorted(hits)} (recall={recall})",
+            "fabricated_citation": fabricated_citation,
+            "omission_only": omission_only,
+            "detail": f"Localizadores ref={sorted(ref_locs)} | Coincidencias={sorted(hits)} (recall={recall})",
         }
 
-    if tipo == "De identificación":
-        ref_clean = _norm(re.sub(r"\(.*?\)", "", ref)).strip(" .")
-        ans_clean = _norm(ans)
+    if question_type == "De identificación":
+        ref_clean = _normalize_text(re.sub(r"\(.*?\)", "", reference)).strip(" .")
+        ans_clean = _normalize_text(answer)
         if not ref_clean:
-            return {"aplica": False, "metodo": "exact_concept", "coincide": None, "detalle": "Referencia vacía."}
+            return {
+                "applies": False,
+                "method": "exact_concept",
+                "matched": None,
+                "detail": "Referencia vacía.",
+            }
         matched = ref_clean in ans_clean
         return {
-            "aplica": True,
-            "metodo": "exact_concept",
-            "coincide": matched,
-            "detalle": f"Concepto '{ref_clean}' {'presente' if matched else 'no literal (validar sinónimos con juez)'}.",
+            "applies": True,
+            "method": "exact_concept",
+            "matched": matched,
+            "detail": f"Concepto '{ref_clean}' {'presente' if matched else 'no literal (validar sinónimos con juez)'}.",
         }
 
-    return {"aplica": False, "metodo": "none", "coincide": None, "detalle": "Tipo abierto; requiere FActScore y G-Eval."}
+    return {
+        "applies": False,
+        "method": "none",
+        "matched": None,
+        "detail": "Tipo abierto; requiere FActScore y G-Eval.",
+    }

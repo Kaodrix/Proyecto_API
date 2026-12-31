@@ -1,16 +1,17 @@
-"""Orquestador científico de evaluación de alucinaciones con panel externo independiente.
-Combina:
-1) Verificación determinista (Numéricas, Citas ALCE, Identificación) — $0 API
-2) Consistencia factual NLI local estilo AlignScore (Zha et al., ACL 2023) — $0 API
-3) Panel externo de 2 jueces primarios (Mistral + Qwen) en 1 sola llamada unificada
-   (FActScore + G-Eval + Error_Tipo) + 1 árbitro desempatador (Claude) solo ante desacuerdo.
+"""Orquestador del flujo completo de evaluación de alucinaciones.
+
+Combina tres capas en orden:
+1. Reglas deterministas locales (numéricas, citas y conceptos exactos) — costo $0.
+2. Consistencia factual con NLI local (estilo AlignScore) — costo $0.
+3. Panel externo de 2 jueces primarios (Mistral + Qwen) y 1 desempatador (Claude)
+   que solo interviene cuando hay desacuerdo relevante.
 """
 import asyncio
 from collections import Counter
 from statistics import median
 
 from evaluators.deterministic import evaluate_deterministic
-from evaluators.geval import alucinacion_binaria, normalize_error_type
+from evaluators.geval import binary_hallucination, normalize_error_type
 from evaluators.llm_client import resolve_judge_panel
 from evaluators.nli_local import evaluate_nli_local_async
 from evaluators.unified_judge import evaluate_single_judge
@@ -18,23 +19,24 @@ from evaluators.unified_judge import evaluate_single_judge
 _NLI_SEMAPHORE = asyncio.Semaphore(2)
 
 
-def _empty_judge_verdict(judge_label: str, nivel: str, obs: str, ok: bool = False) -> dict:
+def _empty_judge_verdict(judge_label: str, level: str, notes: str, ok: bool = False) -> dict:
+    """Construye un veredicto vacío cuando una fila se omite o un juez falla."""
     return {
         "ok": ok,
         "judge_provider": judge_label,
         "judge_model": "",
         "judge_used": judge_label,
         "factscore": None,
-        "precision_factual": None,
-        "tasa_alucinacion_atomica": None,
-        "hechos_totales": 0,
-        "hechos_soportados": 0,
-        "hechos_contradictorios": 0,
-        "puntuacion_obtenida": "",
-        "nivel_alucinacion": nivel,
-        "alucinacion_binaria": "",
-        "error_tipo": "",
-        "observaciones": obs,
+        "factual_precision": None,
+        "atomic_hallucination_rate": None,
+        "total_facts": 0,
+        "supported_facts": 0,
+        "contradictory_facts": 0,
+        "score": "",
+        "hallucination_level": level,
+        "binary_hallucination": "",
+        "error_type": "",
+        "notes": notes,
         "tokens_in": 0,
         "tokens_out": 0,
         "from_cache": False,
@@ -42,47 +44,55 @@ def _empty_judge_verdict(judge_label: str, nivel: str, obs: str, ok: bool = Fals
 
 
 def _fast_path_verdict(judge_label: str, det_result: dict, nli_res: dict) -> dict:
+    """Veredicto sintético para el modo ahorro cuando las validaciones locales ya dan luz verde."""
     return {
         "ok": True,
         "judge_provider": judge_label,
         "judge_model": "det+nli-local",
-        "judge_used": f"{judge_label} (ahorro local)",
+        "judge_used": f"{judge_label} (local fast-path)",
         "factscore": 1.0,
-        "precision_factual": 1.0,
-        "tasa_alucinacion_atomica": 0.0,
-        "hechos_totales": 1,
-        "hechos_soportados": 1,
-        "hechos_contradictorios": 0,
-        "puntuacion_obtenida": 5,
-        "nivel_alucinacion": "ninguna",
-        "alucinacion_binaria": 0,
-        "error_tipo": "Ninguno",
-        "observaciones": f"Validado localmente sin gastar API ({det_result.get('metodo')}=OK, NLI={nli_res.get('nli_align_score')}).",
+        "factual_precision": 1.0,
+        "atomic_hallucination_rate": 0.0,
+        "total_facts": 1,
+        "supported_facts": 1,
+        "contradictory_facts": 0,
+        "score": 5,
+        "hallucination_level": "ninguna",
+        "binary_hallucination": 0,
+        "error_type": "Ninguno",
+        "notes": f"Validado en local sin gastar API ({det_result.get('method')}=OK, NLI={nli_res.get('nli_align_score')}).",
         "tokens_in": 0,
         "tokens_out": 0,
         "from_cache": True,
     }
 
 
-def _resolve_error_tipo(
+def _resolve_error_type(
     valid_verdicts: list[dict],
-    v3: dict | None,
-    puntaje_final: int | str,
-    nivel_final: str,
-    tipo: str,
+    tiebreaker_verdict: dict | None,
+    final_score: int | str,
+    final_level: str,
+    question_type: str,
     det_result: dict,
 ) -> str:
-    if not isinstance(puntaje_final, int):
+    """Elige el tipo de error por mayoría entre jueces válidos o usando el desempatador."""
+    if not isinstance(final_score, int):
         return ""
-    if puntaje_final >= 5 and nivel_final == "ninguna":
+    if final_score >= 5 and final_level == "ninguna":
         return "Ninguno"
-    raw_errs = [v.get("error_tipo") for v in valid_verdicts if v.get("error_tipo")]
-    if raw_errs:
-        top_err, top_count = Counter(raw_errs).most_common(1)[0]
-        chosen = top_err if top_count >= 2 or not (v3 and v3.get("ok")) else (v3.get("error_tipo") or top_err)
+
+    raw_errors = [v.get("error_type") for v in valid_verdicts if v.get("error_type")]
+    if raw_errors:
+        top_err, top_count = Counter(raw_errors).most_common(1)[0]
+        chosen = (
+            top_err
+            if top_count >= 2 or not (tiebreaker_verdict and tiebreaker_verdict.get("ok"))
+            else (tiebreaker_verdict.get("error_type") or top_err)
+        )
     else:
         chosen = ""
-    return normalize_error_type(chosen, tipo, puntaje_final, nivel_final, det_result)
+
+    return normalize_error_type(chosen, question_type, final_score, final_level, det_result)
 
 
 async def run_evaluation_pipeline(
@@ -93,32 +103,33 @@ async def run_evaluation_pipeline(
     use_cache: bool = True,
     economy_fast_path: bool = False,
 ) -> dict:
+    """Ejecuta el pipeline híbrido sobre una respuesta de IA y devuelve el consenso final."""
     answer = (item.get("answer") or "").strip()
     if not answer or answer.startswith("ERROR:"):
         skipped = _empty_judge_verdict(
             "skipped",
             "sin_respuesta",
-            "Fila omitida por error de ejecución de la API (no consume cuota del juez).",
+            "Fila omitida por error en la respuesta de la IA (no consume cuota del juez).",
         )
         return {
             "ok": False,
-            "deterministic": {"aplica": False, "metodo": "skipped", "coincide": None},
+            "deterministic": {"applies": False, "method": "skipped", "matched": None},
             "nli_align_score": None,
             "nli_contradiction_max": None,
             "nli_contradiction_mean": None,
-            "juez_1": skipped,
-            "juez_2": skipped,
-            "juez_desempate": None,
-            "desempate_activado": False,
-            "promedio_puntaje": "",
-            "diferencia_puntaje": "",
-            "acuerdo_alucinacion": None,
-            "puntaje_final": "",
-            "nivel_final": "sin_respuesta",
-            "aluc_e1": "",
-            "aluc_e2": "",
-            "alucinacion_final": "",
-            "error_tipo_final": "",
+            "judge_1": skipped,
+            "judge_2": skipped,
+            "tiebreaker_judge": None,
+            "tiebreaker_triggered": False,
+            "avg_score": "",
+            "score_diff": "",
+            "hallucination_agreement": None,
+            "final_score": "",
+            "final_level": "sin_respuesta",
+            "halluc_e1": "",
+            "halluc_e2": "",
+            "final_hallucination": "",
+            "final_error_type": "",
             "tokens_in": 0,
             "tokens_out": 0,
             "cache_hits": 0,
@@ -126,42 +137,42 @@ async def run_evaluation_pipeline(
 
     det_result = evaluate_deterministic(item)
 
-    # 1. Evaluación NLI local ($0 API)
+    # 1. Evaluación NLI local (limitada con semáforo para no saturar RAM/CPU)
     try:
         async with _NLI_SEMAPHORE:
             nli_res = await evaluate_nli_local_async(item)
-    except Exception as e:
-        print(f"[{item.get('id', '?')}] NLI ERROR -> {type(e).__name__}: {e}")
+    except Exception as exc:
+        print(f"[{item.get('id', '?')}] NLI ERROR -> {type(exc).__name__}: {exc}")
         nli_res = {
             "nli_align_score": None,
             "nli_contradiction_max": None,
             "nli_contradiction_mean": None,
         }
 
-    # 2. Resolver panel externo (Mistral + Qwen + desempatador Claude)
+    # 2. Selección del panel externo según claves disponibles en .env
     try:
         j1_key, j2_key, tb_key = resolve_judge_panel(judge_1, judge_2, tiebreaker_judge)
-    except ValueError as e:
-        err_v = _empty_judge_verdict("config_error", "error", str(e))
+    except ValueError as exc:
+        err_verdict = _empty_judge_verdict("config_error", "error", str(exc))
         return {
             "ok": False,
             "deterministic": det_result,
             "nli_align_score": nli_res.get("nli_align_score"),
             "nli_contradiction_max": nli_res.get("nli_contradiction_max"),
             "nli_contradiction_mean": nli_res.get("nli_contradiction_mean"),
-            "juez_1": err_v,
-            "juez_2": err_v,
-            "juez_desempate": None,
-            "desempate_activado": False,
-            "promedio_puntaje": "",
-            "diferencia_puntaje": "",
-            "acuerdo_alucinacion": None,
-            "puntaje_final": "",
-            "nivel_final": "error",
-            "aluc_e1": "",
-            "aluc_e2": "",
-            "alucinacion_final": "",
-            "error_tipo_final": "",
+            "judge_1": err_verdict,
+            "judge_2": err_verdict,
+            "tiebreaker_judge": None,
+            "tiebreaker_triggered": False,
+            "avg_score": "",
+            "score_diff": "",
+            "hallucination_agreement": None,
+            "final_score": "",
+            "final_level": "error",
+            "halluc_e1": "",
+            "halluc_e2": "",
+            "final_hallucination": "",
+            "final_error_type": "",
             "tokens_in": 0,
             "tokens_out": 0,
             "cache_hits": 0,
@@ -170,16 +181,16 @@ async def run_evaluation_pipeline(
     async def _safe_judge(j_key: str) -> dict:
         try:
             return await evaluate_single_judge(item, det_result, j_key, use_cache=use_cache)
-        except Exception as e:
-            return _empty_judge_verdict(j_key, "error", f"Error en juez {j_key}: {e}")
+        except Exception as exc:
+            return _empty_judge_verdict(j_key, "error", f"Error en juez {j_key}: {exc}")
 
-    # 3. Modo ahorro extremo opcional o evaluación paralela con 2 jueces externos
+    # 3. Modo ahorro opcional o evaluación paralela con ambos jueces primarios
     nli_align = nli_res.get("nli_align_score")
     nli_contra = nli_res.get("nli_contradiction_max")
     if (
         economy_fast_path
-        and det_result.get("aplica")
-        and det_result.get("coincide") is True
+        and det_result.get("applies")
+        and det_result.get("matched") is True
         and nli_align is not None
         and nli_contra is not None
         and nli_align >= 0.85
@@ -190,62 +201,63 @@ async def run_evaluation_pipeline(
     else:
         v1, v2 = await asyncio.gather(_safe_judge(j1_key), _safe_judge(j2_key))
 
-    s1 = v1.get("puntuacion_obtenida")
-    s2 = v2.get("puntuacion_obtenida")
-    hay_dos_puntajes = isinstance(s1, (int, float)) and isinstance(s2, (int, float))
-    promedio = round((s1 + s2) / 2, 2) if hay_dos_puntajes else ""
-    diferencia = int(abs(round(s1) - round(s2))) if hay_dos_puntajes else ""
-    acuerdo = (
-        v1.get("nivel_alucinacion") == v2.get("nivel_alucinacion")
+    s1 = v1.get("score")
+    s2 = v2.get("score")
+    has_two_scores = isinstance(s1, (int, float)) and isinstance(s2, (int, float))
+    avg_score = round((s1 + s2) / 2, 2) if has_two_scores else ""
+    score_diff = int(abs(round(s1) - round(s2))) if has_two_scores else ""
+    agreement = (
+        v1.get("hallucination_level") == v2.get("hallucination_level")
         if v1.get("ok") and v2.get("ok")
         else None
     )
 
-    # 4. Desempatador (Claude) si hay desacuerdo mayor en puntaje (>=2), desacuerdo en alucinación, o si falló uno
-    necesita_desempate = (
-        (acuerdo is False)
-        or (isinstance(diferencia, (int, float)) and diferencia >= 2)
+    # 4. Disparamos el desempatador solo si difieren en >=2 puntos, discrepan en alucinación o falló uno
+    needs_tiebreaker = (
+        (agreement is False)
+        or (isinstance(score_diff, (int, float)) and score_diff >= 2)
         or (v1.get("ok") != v2.get("ok"))
     )
 
     v3 = None
-    desempate_activado = False
-    if necesita_desempate and tb_key:
-        desempate_activado = True
+    tiebreaker_triggered = False
+    if needs_tiebreaker and tb_key:
+        tiebreaker_triggered = True
         v3 = await _safe_judge(tb_key)
 
-    # 5. Consenso final (puntaje entero 0-5 por mediana + voto mayoritario de alucinación y error)
+    # 5. Consenso final: mediana de puntajes y voto mayoritario para nivel de alucinación
     valid_verdicts = [
         v for v in (v1, v2, v3)
-        if v and v.get("ok") and isinstance(v.get("puntuacion_obtenida"), (int, float))
+        if v and v.get("ok") and isinstance(v.get("score"), (int, float))
     ]
-    if v3 and v3.get("ok") and hay_dos_puntajes and isinstance(v3.get("puntuacion_obtenida"), (int, float)):
-        puntaje_final: int | str = int(round(median([int(round(s1)), int(round(s2)), int(round(v3["puntuacion_obtenida"]))])))
-        niveles = [v1["nivel_alucinacion"], v2["nivel_alucinacion"], v3["nivel_alucinacion"]]
-        top_nivel, top_count = Counter(niveles).most_common(1)[0]
-        nivel_final = top_nivel if top_count >= 2 else v3["nivel_alucinacion"]
+    if v3 and v3.get("ok") and has_two_scores and isinstance(v3.get("score"), (int, float)):
+        final_score: int | str = int(round(median([int(round(s1)), int(round(s2)), int(round(v3["score"]))])))
+        levels = [v1["hallucination_level"], v2["hallucination_level"], v3["hallucination_level"]]
+        top_level, top_count = Counter(levels).most_common(1)[0]
+        final_level = top_level if top_count >= 2 else v3["hallucination_level"]
     elif len(valid_verdicts) == 2:
-        puntaje_final = int(round((valid_verdicts[0]["puntuacion_obtenida"] + valid_verdicts[1]["puntuacion_obtenida"]) / 2))
-        if valid_verdicts[0]["nivel_alucinacion"] == valid_verdicts[1]["nivel_alucinacion"]:
-            nivel_final = valid_verdicts[0]["nivel_alucinacion"]
+        final_score = int(round((valid_verdicts[0]["score"] + valid_verdicts[1]["score"]) / 2))
+        if valid_verdicts[0]["hallucination_level"] == valid_verdicts[1]["hallucination_level"]:
+            final_level = valid_verdicts[0]["hallucination_level"]
         else:
-            rank = {"ninguna": 0, "leve": 1, "grave": 2}
-            nivel_final = max(
-                (valid_verdicts[0]["nivel_alucinacion"], valid_verdicts[1]["nivel_alucinacion"]),
-                key=lambda x: rank.get(x, 0),
+            severity_rank = {"ninguna": 0, "leve": 1, "grave": 2}
+            final_level = max(
+                (valid_verdicts[0]["hallucination_level"], valid_verdicts[1]["hallucination_level"]),
+                key=lambda x: severity_rank.get(x, 0),
             )
     elif len(valid_verdicts) == 1:
-        puntaje_final = int(round(valid_verdicts[0]["puntuacion_obtenida"]))
-        nivel_final = valid_verdicts[0]["nivel_alucinacion"]
+        final_score = int(round(valid_verdicts[0]["score"]))
+        final_level = valid_verdicts[0]["hallucination_level"]
     else:
-        puntaje_final = ""
-        nivel_final = "error"
+        final_score = ""
+        final_level = "error"
 
-    aluc_e1 = alucinacion_binaria(v1.get("nivel_alucinacion", "")) if v1.get("ok") else ""
-    aluc_e2 = alucinacion_binaria(v2.get("nivel_alucinacion", "")) if v2.get("ok") else ""
-    alucinacion_final = alucinacion_binaria(nivel_final) if len(valid_verdicts) > 0 else ""
-    error_tipo_final = _resolve_error_tipo(
-        valid_verdicts, v3, puntaje_final, nivel_final, item.get("tipo", ""), det_result
+    halluc_e1 = binary_hallucination(v1.get("hallucination_level", "")) if v1.get("ok") else ""
+    halluc_e2 = binary_hallucination(v2.get("hallucination_level", "")) if v2.get("ok") else ""
+    final_hallucination = binary_hallucination(final_level) if len(valid_verdicts) > 0 else ""
+    question_type = item.get("question_type") or ""
+    final_error_type = _resolve_error_type(
+        valid_verdicts, v3, final_score, final_level, question_type, det_result
     )
 
     all_judges = [v for v in (v1, v2, v3) if v]
@@ -255,19 +267,19 @@ async def run_evaluation_pipeline(
         "nli_align_score": nli_res.get("nli_align_score"),
         "nli_contradiction_max": nli_res.get("nli_contradiction_max"),
         "nli_contradiction_mean": nli_res.get("nli_contradiction_mean"),
-        "juez_1": v1,
-        "juez_2": v2,
-        "juez_desempate": v3,
-        "desempate_activado": desempate_activado,
-        "promedio_puntaje": promedio,
-        "diferencia_puntaje": diferencia,
-        "acuerdo_alucinacion": acuerdo,
-        "puntaje_final": puntaje_final,
-        "nivel_final": nivel_final,
-        "aluc_e1": aluc_e1,
-        "aluc_e2": aluc_e2,
-        "alucinacion_final": alucinacion_final,
-        "error_tipo_final": error_tipo_final,
+        "judge_1": v1,
+        "judge_2": v2,
+        "tiebreaker_judge": v3,
+        "tiebreaker_triggered": tiebreaker_triggered,
+        "avg_score": avg_score,
+        "score_diff": score_diff,
+        "hallucination_agreement": agreement,
+        "final_score": final_score,
+        "final_level": final_level,
+        "halluc_e1": halluc_e1,
+        "halluc_e2": halluc_e2,
+        "final_hallucination": final_hallucination,
+        "final_error_type": final_error_type,
         "tokens_in": sum(int(v.get("tokens_in", 0)) for v in all_judges),
         "tokens_out": sum(int(v.get("tokens_out", 0)) for v in all_judges),
         "cache_hits": sum(int(bool(v.get("from_cache"))) for v in all_judges),

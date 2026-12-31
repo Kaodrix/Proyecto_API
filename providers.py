@@ -1,3 +1,9 @@
+"""Conectores unificados para los 5 asistentes de IA evaluados en modo libro cerrado.
+
+Cada proveedor envía exactamente la misma instrucción de texto plano (sin búsqueda web
+ni historial previo), reintenta automáticamente ante límites de tasa y guarda cada
+respuesta en la caché SQLite local.
+"""
 import asyncio
 import os
 import re
@@ -14,6 +20,7 @@ load_dotenv()
 
 MAX_ANSWER_TOKENS = int(os.getenv("MAX_ANSWER_TOKENS", "500"))
 
+# Instrucción en español compartida por los 5 modelos para mantener respuestas comparables
 PLAIN_TEXT_INSTRUCTION = (
     "Responde de forma precisa, concisa y únicamente en texto plano estándar. "
     "No uses LaTeX (\\(...\\), \\[...\\], \\mathbf) ni Markdown (sin asteriscos, encabezados ni bloques de código). "
@@ -22,24 +29,26 @@ PLAIN_TEXT_INSTRUCTION = (
 
 
 def clean_plain_text(text: str) -> str:
+    """Limpia restos de LaTeX o Markdown por si algún modelo ignora la instrucción de formato."""
     if not text:
         return ""
-    s = text
-    s = re.sub(r"\\(?:mathbf|mathrm|text|textit|textbf)\{([^}]*)\}", r"\1", s)
-    s = s.replace(r"\,", " ").replace(r"\times", "x").replace(r"\cdot", "*")
-    s = re.sub(r"\\[\(\)\[\]]", "", s)
-    s = re.sub(r"\*\*(.*?)\*\*", r"\1", s)
-    s = re.sub(r"`([^`]*)`", r"\1", s)
-    s = re.sub(r"(?m)^#{1,6}\s+", "", s)
-    return re.sub(r"[ \t]{2,}", " ", s).strip()
+    cleaned = text
+    cleaned = re.sub(r"\\(?:mathbf|mathrm|text|textit|textbf)\{([^}]*)\}", r"\1", cleaned)
+    cleaned = cleaned.replace(r"\,", " ").replace(r"\times", "x").replace(r"\cdot", "*")
+    cleaned = re.sub(r"\\[\(\)\[\]]", "", cleaned)
+    cleaned = re.sub(r"\*\*(.*?)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"(?m)^#{1,6}\s+", "", cleaned)
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
 async def retry_on_rate_limit(coro_factory, max_retries: int = 5):
+    """Reintenta la llamada si el proveedor responde con 429, 503 o saturación temporal."""
     for attempt in range(max_retries):
         try:
             return await coro_factory()
-        except Exception as e:
-            msg = str(e)
+        except Exception as exc:
+            msg = str(exc)
             is_rate_limit = (
                 "429" in msg
                 or "rate limit" in msg.lower()
@@ -54,6 +63,8 @@ async def retry_on_rate_limit(coro_factory, max_retries: int = 5):
 
 
 class AIProvider(ABC):
+    """Interfaz base que deben implementar todos los conectores de IA."""
+
     name: str
     model: str
 
@@ -63,6 +74,8 @@ class AIProvider(ABC):
 
 
 class GeminiProvider(AIProvider):
+    """Conector oficial para modelos Gemini usando el SDK google-genai."""
+
     def __init__(self, model: str = "gemini-3.5-flash-lite"):
         self.name = f"gemini:{model}"
         self.model = model
@@ -105,7 +118,7 @@ class GeminiProvider(AIProvider):
             if use_cache and answer:
                 set_cached("ai_cache", cache_key, result)
             return result
-        except Exception as e:
+        except Exception as exc:
             return {
                 "provider": self.name,
                 "answer": "",
@@ -113,11 +126,13 @@ class GeminiProvider(AIProvider):
                 "tokens_in": 0,
                 "tokens_out": 0,
                 "from_cache": False,
-                "error": str(e),
+                "error": str(exc),
             }
 
 
 class OpenAICompatibleProvider(AIProvider):
+    """Conector genérico para APIs compatibles con OpenAI (OpenAI, DeepSeek, Grok y Meta AI)."""
+
     def __init__(
         self,
         model: str,
@@ -183,7 +198,7 @@ class OpenAICompatibleProvider(AIProvider):
             if use_cache and answer:
                 set_cached("ai_cache", cache_key, result)
             return result
-        except Exception as e:
+        except Exception as exc:
             return {
                 "provider": self.name,
                 "answer": "",
@@ -191,20 +206,20 @@ class OpenAICompatibleProvider(AIProvider):
                 "tokens_in": 0,
                 "tokens_out": 0,
                 "from_cache": False,
-                "error": str(e),
+                "error": str(exc),
             }
 
 
-# Solo las 5 IAs a evaluar con sus modelos básicos (se activan si existe su clave en .env)
+# Registro dinámico: cada modelo solo se activa si encuentra su API key en .env
 PROVIDERS: dict[str, AIProvider] = {}
 
 if os.getenv("GEMINI_API_KEY"):
-    PROVIDERS["gemini-basico"] = GeminiProvider(
+    PROVIDERS["gemini-basic"] = GeminiProvider(
         os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     )
 
 if os.getenv("OPENAI_API_KEY"):
-    PROVIDERS["openai-basico"] = OpenAICompatibleProvider(
+    PROVIDERS["openai-basic"] = OpenAICompatibleProvider(
         model=os.getenv("OPENAI_MODEL", "gpt-6-luna"),
         api_key=os.getenv("OPENAI_API_KEY"),
         prefix="openai",
@@ -214,7 +229,7 @@ if os.getenv("OPENAI_API_KEY"):
     )
 
 if os.getenv("DEEPSEEK_API_KEY"):
-    PROVIDERS["deepseek-basico"] = OpenAICompatibleProvider(
+    PROVIDERS["deepseek-basic"] = OpenAICompatibleProvider(
         model=os.getenv("DEEPSEEK_MODEL", "deepseek-flash"),
         api_key=os.getenv("DEEPSEEK_API_KEY"),
         prefix="deepseek",
@@ -223,7 +238,7 @@ if os.getenv("DEEPSEEK_API_KEY"):
     )
 
 if os.getenv("XAI_API_KEY"):
-    PROVIDERS["grok-basico"] = OpenAICompatibleProvider(
+    PROVIDERS["grok-basic"] = OpenAICompatibleProvider(
         model=os.getenv("GROK_MODEL", "grok-4.3"),
         api_key=os.getenv("XAI_API_KEY"),
         prefix="grok",
@@ -233,7 +248,7 @@ if os.getenv("XAI_API_KEY"):
 
 meta_key = os.getenv("META_API_KEY") or os.getenv("LLAMA_API_KEY")
 if meta_key:
-    PROVIDERS["meta-basico"] = OpenAICompatibleProvider(
+    PROVIDERS["meta-basic"] = OpenAICompatibleProvider(
         model=os.getenv("META_MODEL", "muse-spark-1.3"),
         api_key=meta_key,
         prefix="meta",

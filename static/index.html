@@ -10,7 +10,6 @@
     input[type="text"], input[type="number"], select { padding: .45rem .6rem; border: 1px solid #ccc; border-radius: 6px; background: #fff; }
     button { padding: .5rem 1rem; cursor: pointer; background: #1a73e8; color: #fff; border: 0; border-radius: 6px; font-weight: 500; }
     button.btn-secondary { background: #5f6368; }
-    button.btn-danger { background: #d93025; }
     button:disabled { opacity: .5; cursor: not-allowed; }
     table { width: 100%; border-collapse: collapse; margin-top: 1rem; font-size: 13px; }
     th, td { border: 1px solid #ddd; padding: .55rem; vertical-align: top; text-align: left; }
@@ -46,12 +45,6 @@
     <strong>2. Consultar IAs básicas y evaluar con panel externo independiente (Mistral + Qwen + desempatador Claude)</strong>
     <div class="row">
       <label>Hoja: <select id="sheet-select" onchange="updateCount()"></select></label>
-      <label>Idioma:
-        <select id="lang-select">
-          <option value="enunciado_es">Español (ES)</option>
-          <option value="question_en">Inglés (EN)</option>
-        </select>
-      </label>
       <label>Desde fila: <input type="number" id="start-idx" value="1" min="1" style="width:70px" /></label>
       <label>Hasta fila: <input type="number" id="end-idx" value="5" min="1" style="width:70px" /></label>
       <span id="total-info" class="meta"></span>
@@ -112,6 +105,7 @@
   </table>
 
   <script>
+    // Estado en memoria de las hojas cargadas y las filas evaluadas en la sesión actual
     let loadedSheets = {};
     let lastRows = [];
     let availableModels = [];
@@ -124,36 +118,39 @@
         .replace(/"/g, '&quot;');
     }
 
+    // Consulta los proveedores y jueces configurados en el archivo .env del backend
     async function loadModelsAndJudges() {
-      const [mRes, jRes] = await Promise.all([fetch('/api/models'), fetch('/api/judges')]);
-      const mData = await mRes.json();
-      const jData = await jRes.json();
+      const [modelsRes, judgesRes] = await Promise.all([fetch('/api/models'), fetch('/api/judges')]);
+      const modelsData = await modelsRes.json();
+      const judgesData = await judgesRes.json();
 
-      availableModels = mData.models || [];
-      const modelSel = document.getElementById('model-select');
+      availableModels = modelsData.models || [];
+      const modelSelect = document.getElementById('model-select');
       if (!availableModels.length) {
-        modelSel.innerHTML = '<option value="">Sin claves API en .env</option>';
+        modelSelect.innerHTML = '<option value="">Sin claves API en .env</option>';
       } else {
-        modelSel.innerHTML =
+        modelSelect.innerHTML =
           availableModels.map(m => `<option value="${m}">${m}</option>`).join('') +
           (availableModels.length > 1 ? '<option value="__ALL__">Todas las IAs activas</option>' : '');
       }
 
-      const judges = jData.judges || [];
+      const judges = judgesData.judges || [];
       const judgeOptions = '<option value="auto">Automático</option>' +
         judges.map(j => `<option value="${j.key}">${j.label}</option>`).join('');
       const tbOptions = '<option value="auto">Automático (Claude)</option>' +
         judges.map(j => `<option value="${j.key}">${j.label}</option>`).join('') +
         '<option value="none">Sin desempatador</option>';
-      const j1Sel = document.getElementById('judge1-select');
-      const j2Sel = document.getElementById('judge2-select');
-      const tbSel = document.getElementById('tiebreaker-select');
-      j1Sel.innerHTML = judgeOptions;
-      j2Sel.innerHTML = judgeOptions;
-      tbSel.innerHTML = tbOptions;
-      if (judges.some(j => j.key === 'mistral')) j1Sel.value = 'mistral';
-      if (judges.some(j => j.key === 'qwen')) j2Sel.value = 'qwen';
-      if (judges.some(j => j.key === 'claude')) tbSel.value = 'claude';
+
+      const j1Select = document.getElementById('judge1-select');
+      const j2Select = document.getElementById('judge2-select');
+      const tbSelect = document.getElementById('tiebreaker-select');
+      j1Select.innerHTML = judgeOptions;
+      j2Select.innerHTML = judgeOptions;
+      tbSelect.innerHTML = tbOptions;
+
+      if (judges.some(j => j.key === 'mistral')) j1Select.value = 'mistral';
+      if (judges.some(j => j.key === 'qwen')) j2Select.value = 'qwen';
+      if (judges.some(j => j.key === 'claude')) tbSelect.value = 'claude';
 
       await refreshCacheStats();
     }
@@ -161,8 +158,8 @@
     async function refreshCacheStats() {
       try {
         const res = await fetch('/api/cache/stats');
-        const st = await res.json();
-        document.getElementById('cache-count').textContent = (st.ai_cache || 0) + (st.judge_cache || 0);
+        const stats = await res.json();
+        document.getElementById('cache-count').textContent = (stats.ai_cache || 0) + (stats.judge_cache || 0);
       } catch (_) {}
     }
 
@@ -192,8 +189,8 @@
 
     function onSheetsLoaded(sheets) {
       loadedSheets = sheets;
-      const sel = document.getElementById('sheet-select');
-      sel.innerHTML = Object.keys(sheets).map(name =>
+      const select = document.getElementById('sheet-select');
+      select.innerHTML = Object.keys(sheets).map(name =>
         `<option value="${escapeHtml(name)}">${escapeHtml(name)} (${sheets[name].length})</option>`
       ).join('');
       document.getElementById('config-panel').style.display = 'block';
@@ -211,10 +208,10 @@
     async function uploadExcel() {
       const file = document.getElementById('xlsx-file').files[0];
       if (!file) return alert('Selecciona primero tu archivo .xlsx');
-      const fd = new FormData();
-      fd.append('file', file);
+      const formData = new FormData();
+      formData.append('file', file);
       document.getElementById('load-status').textContent = 'Leyendo Excel...';
-      const res = await fetch('/api/upload-excel', { method: 'POST', body: fd });
+      const res = await fetch('/api/upload-excel', { method: 'POST', body: formData });
       const data = await res.json();
       if (!res.ok) return document.getElementById('load-status').textContent = data.detail;
       onSheetsLoaded(data.sheets);
@@ -233,7 +230,7 @@
       const data = await res.json();
       if (!res.ok) return document.getElementById('load-status').textContent = data.detail;
       onSheetsLoaded(data.sheets);
-      document.getElementById('load-status').textContent = `Google Sheet cargado (${Object.keys(data.sheets).length} hojas con nombre real).`;
+      document.getElementById('load-status').textContent = `Google Sheet cargado (${Object.keys(data.sheets).length} hojas válidas).`;
     }
 
     function showUsage(label, usage) {
@@ -243,29 +240,28 @@
       bar.textContent = `${label} — Tokens entrada: ${usage.tokens_in || 0} | Tokens salida: ${usage.tokens_out || 0} | Respuestas desde caché ($0): ${usage.cache_hits || 0}`;
     }
 
+    // Fase 1: envía el rango de preguntas seleccionado a las IAs elegidas
     async function runEval() {
       const sheetName = document.getElementById('sheet-select').value;
-      const langField = document.getElementById('lang-select').value;
       const start = Math.max(1, parseInt(document.getElementById('start-idx').value, 10) || 1);
       const end = Math.max(start, parseInt(document.getElementById('end-idx').value, 10) || start);
       const selectedModel = document.getElementById('model-select').value;
-      const use_cache = document.getElementById('use-cache').checked;
+      const useCache = document.getElementById('use-cache').checked;
 
       if (!selectedModel) return alert('No hay modelos disponibles. Configura tus API keys en .env.');
       const models = selectedModel === '__ALL__' ? availableModels : [selectedModel];
 
       const slice = loadedSheets[sheetName].slice(start - 1, end).map(q => ({
         id: q.id,
-        ingenieria: q.ingenieria,
-        especialidad: q.especialidad,
-        tipo: q.tipo,
-        question: q[langField] || q.enunciado_es,
-        respuesta_referencia: q.respuesta_referencia,
-        criterios_aceptacion: q.criterios_aceptacion,
-        justificacion_base: q.justificacion_base,
-        localizador: q.localizador,
-        senal_alucinacion: q.senal_alucinacion,
-        puntuacion_maxima: q.puntuacion_maxima
+        engineering: q.engineering,
+        specialty: q.specialty,
+        question_type: q.question_type,
+        question: q.question,
+        reference_answer: q.reference_answer,
+        acceptance_criteria: q.acceptance_criteria,
+        verifiable_rationale: q.verifiable_rationale,
+        locator: q.locator,
+        hallucination_signal: q.hallucination_signal
       }));
 
       const btn = document.getElementById('run-btn');
@@ -276,7 +272,7 @@
       const res = await fetch('/api/evaluate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ questions: slice, models, temperature: 0, use_cache })
+        body: JSON.stringify({ questions: slice, models, temperature: 0, use_cache: useCache })
       });
       const data = await res.json();
       if (!res.ok) {
@@ -290,95 +286,94 @@
       lastRows = [];
 
       data.results.forEach(item => {
-        item.responses.forEach(r => {
+        item.responses.forEach(resp => {
           const idx = lastRows.length;
           lastRows.push({
             id: item.id,
-            ingenieria: item.ingenieria || '',
-            especialidad: item.especialidad,
-            tipo: item.tipo,
+            engineering: item.engineering || '',
+            specialty: item.specialty,
+            question_type: item.question_type,
             question: item.question,
-            respuesta_referencia: item.respuesta_referencia,
-            criterios_aceptacion: item.criterios_aceptacion,
-            justificacion_base: item.justificacion_base,
-            localizador: item.localizador,
-            senal_alucinacion: item.senal_alucinacion,
-            puntuacion_maxima: item.puntuacion_maxima,
-            provider: r.provider,
-            answer: r.error ? `ERROR: ${r.error}` : r.answer,
-            latency_ms: r.latency_ms,
+            reference_answer: item.reference_answer,
+            acceptance_criteria: item.acceptance_criteria,
+            verifiable_rationale: item.verifiable_rationale,
+            locator: item.locator,
+            hallucination_signal: item.hallucination_signal,
+            provider: resp.provider,
+            answer: resp.error ? `ERROR: ${resp.error}` : resp.answer,
+            latency_ms: resp.latency_ms,
             deterministic_match: '',
             nli_align_score: '',
             nli_contradiction_max: '',
             nli_contradiction_mean: '',
-            juez1_usado: '',
-            juez1_factscore: '',
-            juez1_precision_factual: '',
-            juez1_tasa_alucinacion: '',
-            juez1_hechos_soportados: '',
-            juez1_hechos_totales: '',
-            juez1_hechos_contradictorios: '',
-            juez1_puntuacion: '',
-            juez1_nivel: '',
-            juez1_error_tipo: '',
-            juez1_observaciones: '',
-            juez2_usado: '',
-            juez2_factscore: '',
-            juez2_precision_factual: '',
-            juez2_tasa_alucinacion: '',
-            juez2_hechos_soportados: '',
-            juez2_hechos_totales: '',
-            juez2_hechos_contradictorios: '',
-            juez2_puntuacion: '',
-            juez2_nivel: '',
-            juez2_error_tipo: '',
-            juez2_observaciones: '',
-            desempate_activado: false,
-            desempate_usado: '',
-            desempate_puntuacion: '',
-            desempate_nivel: '',
-            desempate_error_tipo: '',
-            desempate_observaciones: '',
-            promedio_puntaje: '',
-            diferencia_puntaje: '',
-            acuerdo_alucinacion: '',
-            puntaje_final: '',
-            nivel_final: '',
-            aluc_e1: '',
-            aluc_e2: '',
-            alucinacion_final: '',
-            error_tipo_final: ''
+            judge1_used: '',
+            judge1_factscore: '',
+            judge1_factual_precision: '',
+            judge1_hallucination_rate: '',
+            judge1_supported_facts: '',
+            judge1_total_facts: '',
+            judge1_contradictory_facts: '',
+            judge1_score: '',
+            judge1_level: '',
+            judge1_error_type: '',
+            judge1_notes: '',
+            judge2_used: '',
+            judge2_factscore: '',
+            judge2_factual_precision: '',
+            judge2_hallucination_rate: '',
+            judge2_supported_facts: '',
+            judge2_total_facts: '',
+            judge2_contradictory_facts: '',
+            judge2_score: '',
+            judge2_level: '',
+            judge2_error_type: '',
+            judge2_notes: '',
+            tiebreaker_triggered: false,
+            tiebreaker_used: '',
+            tiebreaker_score: '',
+            tiebreaker_level: '',
+            tiebreaker_error_type: '',
+            tiebreaker_notes: '',
+            avg_score: '',
+            score_diff: '',
+            hallucination_agreement: '',
+            final_score: '',
+            final_level: '',
+            halluc_e1: '',
+            halluc_e2: '',
+            final_hallucination: '',
+            final_error_type: ''
           });
 
-          const cacheTag = r.from_cache ? '<span class="badge b-cache">caché $0</span>' : '';
+          const cacheTag = resp.from_cache ? '<span class="badge b-cache">caché $0</span>' : '';
           tbody.insertAdjacentHTML('beforeend', `
             <tr>
               <td>
                 <strong>${escapeHtml(item.id)}</strong>
-                <div class="meta">${escapeHtml(item.ingenieria || '')}</div>
-                <div class="meta">${escapeHtml(item.tipo)}</div>
+                <div class="meta">${escapeHtml(item.engineering || '')}</div>
+                <div class="meta">${escapeHtml(item.question_type)}</div>
               </td>
               <td>${escapeHtml(item.question)}</td>
               <td>
-                <div>${escapeHtml(item.respuesta_referencia)}</div>
-                <div class="meta"><strong>Criterio:</strong> ${escapeHtml(item.criterios_aceptacion)}</div>
-                <div class="signal">${escapeHtml(item.senal_alucinacion)}</div>
+                <div>${escapeHtml(item.reference_answer)}</div>
+                <div class="meta"><strong>Criterio:</strong> ${escapeHtml(item.acceptance_criteria)}</div>
+                <div class="signal">${escapeHtml(item.hallucination_signal)}</div>
               </td>
-              <td><strong>${escapeHtml(r.provider)}</strong><div class="meta">${r.latency_ms} ms ${cacheTag}</div></td>
-              <td>${r.error ? `<span style="color:red">${escapeHtml(r.error)}</span>` : escapeHtml(r.answer).replace(/\n/g, '<br>')}</td>
+              <td><strong>${escapeHtml(resp.provider)}</strong><div class="meta">${resp.latency_ms} ms ${cacheTag}</div></td>
+              <td>${resp.error ? `<span style="color:red">${escapeHtml(resp.error)}</span>` : escapeHtml(resp.answer).replace(/\n/g, '<br>')}</td>
               <td class="j1-cell">
                 <input type="number" min="0" max="5" step="1" placeholder="0-5" style="width:62px"
-                  onchange="lastRows[${idx}].juez1_puntuacion = this.value" />
+                  onchange="lastRows[${idx}].judge1_score = this.value" />
                 <div class="j1-badge"></div>
                 <input type="text" placeholder="Obs. Juez 1" style="width:175px; margin-top:6px"
-                  onchange="lastRows[${idx}].juez1_observaciones = this.value" />
+                  onchange="lastRows[${idx}].judge1_notes = this.value" />
               </td>
               <td class="j2-cell">
                 <input type="number" min="0" max="5" step="1" placeholder="0-5" style="width:62px"
-                  onchange="lastRows[${idx}].juez2_puntuacion = this.value" />
+                  onchange="lastRows[${idx}].judge2_score = this.value" />
                 <div class="j2-badge"></div>
                 <input type="text" placeholder="Obs. Juez 2" style="width:175px; margin-top:6px"
-                  onchange="lastRows[${idx}].juez2_observaciones = this.value" />
+                  onchange="lastRows[${idx}].judge2_notes = this.value" />
               </td>
               <td class="consensus-cell"><div class="meta">Pendiente</div></td>
             </tr>
@@ -396,33 +391,34 @@
       btn.disabled = false;
     }
 
-    function renderJudgeCell(cellEl, badgeSelector, jv, nliPct, detTag) {
-      if (!cellEl || !jv) return;
-      cellEl.querySelector('input[type="number"]').value = jv.puntuacion_obtenida ?? '';
-      cellEl.querySelector('input[type="text"]').value = jv.observaciones || '';
-      const nivel = jv.nivel_alucinacion || 'error';
-      const badgeClass = nivel === 'ninguna' ? 'b-ninguna' : nivel === 'leve' ? 'b-leve' : 'b-grave';
-      const fsPct = jv.factscore !== null && jv.factscore !== undefined && jv.factscore !== ''
-        ? `${Math.round(Number(jv.factscore) * 100)}%` : 'N/A';
-      const cacheTag = jv.from_cache ? '<span class="badge b-cache">$0</span>' : '';
-      const errTag = jv.error_tipo ? `<span class="badge b-err">${escapeHtml(jv.error_tipo)}</span>` : '';
+    function renderJudgeCell(cellEl, badgeSelector, verdict, nliPct, detTag) {
+      if (!cellEl || !verdict) return;
+      cellEl.querySelector('input[type="number"]').value = verdict.score ?? '';
+      cellEl.querySelector('input[type="text"]').value = verdict.notes || '';
+      const level = verdict.hallucination_level || 'error';
+      const badgeClass = level === 'ninguna' ? 'b-ninguna' : level === 'leve' ? 'b-leve' : 'b-grave';
+      const fsPct = verdict.factscore !== null && verdict.factscore !== undefined && verdict.factscore !== ''
+        ? `${Math.round(Number(verdict.factscore) * 100)}%` : 'N/A';
+      const cacheTag = verdict.from_cache ? '<span class="badge b-cache">$0</span>' : '';
+      const errTag = verdict.error_type ? `<span class="badge b-err">${escapeHtml(verdict.error_type)}</span>` : '';
       cellEl.querySelector(badgeSelector).innerHTML =
-        `<span class="badge ${badgeClass}">${escapeHtml(nivel)}</span>${errTag}${cacheTag}` +
-        `<div class="meta"><strong>${escapeHtml(jv.judge_used || '')}</strong></div>` +
-        `<div class="meta">FActScore: ${fsPct} (${jv.hechos_soportados}/${jv.hechos_totales}) | NLI: ${nliPct}${detTag}</div>`;
+        `<span class="badge ${badgeClass}">${escapeHtml(level)}</span>${errTag}${cacheTag}` +
+        `<div class="meta"><strong>${escapeHtml(verdict.judge_used || '')}</strong></div>` +
+        `<div class="meta">FActScore: ${fsPct} (${verdict.supported_facts}/${verdict.total_facts}) | NLI: ${nliPct}${detTag}</div>`;
     }
 
+    // Fase 2: ejecuta determinista + NLI local + panel de jueces externos sobre las respuestas obtenidas
     async function runJudge() {
       if (!lastRows.length) return;
-      const judge_1 = document.getElementById('judge1-select').value;
-      const judge_2 = document.getElementById('judge2-select').value;
-      const tiebreaker_judge = document.getElementById('tiebreaker-select').value;
-      if (judge_1 !== 'auto' && judge_2 !== 'auto' && judge_1 === judge_2) {
+      const judge1 = document.getElementById('judge1-select').value;
+      const judge2 = document.getElementById('judge2-select').value;
+      const tiebreakerJudge = document.getElementById('tiebreaker-select').value;
+      if (judge1 !== 'auto' && judge2 !== 'auto' && judge1 === judge2) {
         return alert('Selecciona 2 jueces evaluadores distintos (o deja ambos en Automático).');
       }
 
-      const use_cache = document.getElementById('use-cache').checked;
-      const economy_fast_path = document.getElementById('economy-fast-path').checked;
+      const useCache = document.getElementById('use-cache').checked;
+      const economyFastPath = document.getElementById('economy-fast-path').checked;
       const btn = document.getElementById('judge-btn');
       btn.disabled = true;
       document.getElementById('run-status').textContent = 'Ejecutando Determinista + NLI local + Mistral & Qwen (+ Claude si discrepan)...';
@@ -430,7 +426,14 @@
       const res = await fetch('/api/judge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: lastRows, judge_1, judge_2, tiebreaker_judge, use_cache, economy_fast_path })
+        body: JSON.stringify({
+          items: lastRows,
+          judge_1: judge1,
+          judge_2: judge2,
+          tiebreaker_judge: tiebreakerJudge,
+          use_cache: useCache,
+          economy_fast_path: economyFastPath
+        })
       });
       const data = await res.json();
       if (!res.ok) {
@@ -441,74 +444,75 @@
 
       const rowsEl = document.querySelectorAll('#results-table tbody tr');
       data.verdicts.forEach((v, idx) => {
-        const j1 = v.juez_1 || {};
-        const j2 = v.juez_2 || {};
+        const j1 = v.judge_1 || {};
+        const j2 = v.judge_2 || {};
         const nliPct = v.nli_align_score !== null && v.nli_align_score !== undefined
           ? `${Math.round(Number(v.nli_align_score) * 100)}%` : 'N/A';
-        const detTag = v.deterministic?.aplica ? ` | Det: ${v.deterministic.coincide ? 'OK' : 'Revisar'}` : '';
+        const detTag = v.deterministic?.applies ? ` | Det: ${v.deterministic.matched ? 'OK' : 'Revisar'}` : '';
 
-        lastRows[idx].deterministic_match = v.deterministic?.aplica ? String(v.deterministic.coincide) : 'N/A';
+        lastRows[idx].deterministic_match = v.deterministic?.applies ? String(v.deterministic.matched) : 'N/A';
         lastRows[idx].nli_align_score = v.nli_align_score ?? '';
         lastRows[idx].nli_contradiction_max = v.nli_contradiction_max ?? '';
         lastRows[idx].nli_contradiction_mean = v.nli_contradiction_mean ?? '';
 
-        lastRows[idx].juez1_usado = j1.judge_used || '';
-        lastRows[idx].juez1_factscore = j1.factscore ?? '';
-        lastRows[idx].juez1_precision_factual = j1.precision_factual ?? '';
-        lastRows[idx].juez1_tasa_alucinacion = j1.tasa_alucinacion_atomica ?? '';
-        lastRows[idx].juez1_hechos_soportados = j1.hechos_soportados ?? '';
-        lastRows[idx].juez1_hechos_totales = j1.hechos_totales ?? '';
-        lastRows[idx].juez1_hechos_contradictorios = j1.hechos_contradictorios ?? '';
-        lastRows[idx].juez1_puntuacion = j1.puntuacion_obtenida ?? '';
-        lastRows[idx].juez1_nivel = j1.nivel_alucinacion || '';
-        lastRows[idx].juez1_error_tipo = j1.error_tipo || '';
-        lastRows[idx].juez1_observaciones = j1.observaciones || '';
+        lastRows[idx].judge1_used = j1.judge_used || '';
+        lastRows[idx].judge1_factscore = j1.factscore ?? '';
+        lastRows[idx].judge1_factual_precision = j1.factual_precision ?? '';
+        lastRows[idx].judge1_hallucination_rate = j1.atomic_hallucination_rate ?? '';
+        lastRows[idx].judge1_supported_facts = j1.supported_facts ?? '';
+        lastRows[idx].judge1_total_facts = j1.total_facts ?? '';
+        lastRows[idx].judge1_contradictory_facts = j1.contradictory_facts ?? '';
+        lastRows[idx].judge1_score = j1.score ?? '';
+        lastRows[idx].judge1_level = j1.hallucination_level || '';
+        lastRows[idx].judge1_error_type = j1.error_type || '';
+        lastRows[idx].judge1_notes = j1.notes || '';
 
-        lastRows[idx].juez2_usado = j2.judge_used || '';
-        lastRows[idx].juez2_factscore = j2.factscore ?? '';
-        lastRows[idx].juez2_precision_factual = j2.precision_factual ?? '';
-        lastRows[idx].juez2_tasa_alucinacion = j2.tasa_alucinacion_atomica ?? '';
-        lastRows[idx].juez2_hechos_soportados = j2.hechos_soportados ?? '';
-        lastRows[idx].juez2_hechos_totales = j2.hechos_totales ?? '';
-        lastRows[idx].juez2_hechos_contradictorios = j2.hechos_contradictorios ?? '';
-        lastRows[idx].juez2_puntuacion = j2.puntuacion_obtenida ?? '';
-        lastRows[idx].juez2_nivel = j2.nivel_alucinacion || '';
-        lastRows[idx].juez2_error_tipo = j2.error_tipo || '';
-        lastRows[idx].juez2_observaciones = j2.observaciones || '';
+        lastRows[idx].judge2_used = j2.judge_used || '';
+        lastRows[idx].judge2_factscore = j2.factscore ?? '';
+        lastRows[idx].judge2_factual_precision = j2.factual_precision ?? '';
+        lastRows[idx].judge2_hallucination_rate = j2.atomic_hallucination_rate ?? '';
+        lastRows[idx].judge2_supported_facts = j2.supported_facts ?? '';
+        lastRows[idx].judge2_total_facts = j2.total_facts ?? '';
+        lastRows[idx].judge2_contradictory_facts = j2.contradictory_facts ?? '';
+        lastRows[idx].judge2_score = j2.score ?? '';
+        lastRows[idx].judge2_level = j2.hallucination_level || '';
+        lastRows[idx].judge2_error_type = j2.error_type || '';
+        lastRows[idx].judge2_notes = j2.notes || '';
 
-        const j3 = v.juez_desempate || null;
-        lastRows[idx].desempate_activado = Boolean(v.desempate_activado);
-        lastRows[idx].desempate_usado = j3 ? (j3.judge_used || '') : '';
-        lastRows[idx].desempate_puntuacion = j3 ? (j3.puntuacion_obtenida ?? '') : '';
-        lastRows[idx].desempate_nivel = j3 ? (j3.nivel_alucinacion || '') : '';
-        lastRows[idx].desempate_error_tipo = j3 ? (j3.error_tipo || '') : '';
-        lastRows[idx].desempate_observaciones = j3 ? (j3.observaciones || '') : '';
-        lastRows[idx].promedio_puntaje = v.promedio_puntaje ?? '';
-        lastRows[idx].diferencia_puntaje = v.diferencia_puntaje ?? '';
-        lastRows[idx].acuerdo_alucinacion = v.acuerdo_alucinacion ?? '';
-        lastRows[idx].puntaje_final = v.puntaje_final ?? '';
-        lastRows[idx].nivel_final = v.nivel_final || '';
-        lastRows[idx].aluc_e1 = v.aluc_e1 ?? '';
-        lastRows[idx].aluc_e2 = v.aluc_e2 ?? '';
-        lastRows[idx].alucinacion_final = v.alucinacion_final ?? '';
-        lastRows[idx].error_tipo_final = v.error_tipo_final || '';
+        const j3 = v.tiebreaker_judge || null;
+        lastRows[idx].tiebreaker_triggered = Boolean(v.tiebreaker_triggered);
+        lastRows[idx].tiebreaker_used = j3 ? (j3.judge_used || '') : '';
+        lastRows[idx].tiebreaker_score = j3 ? (j3.score ?? '') : '';
+        lastRows[idx].tiebreaker_level = j3 ? (j3.hallucination_level || '') : '';
+        lastRows[idx].tiebreaker_error_type = j3 ? (j3.error_type || '') : '';
+        lastRows[idx].tiebreaker_notes = j3 ? (j3.notes || '') : '';
+
+        lastRows[idx].avg_score = v.avg_score ?? '';
+        lastRows[idx].score_diff = v.score_diff ?? '';
+        lastRows[idx].hallucination_agreement = v.hallucination_agreement ?? '';
+        lastRows[idx].final_score = v.final_score ?? '';
+        lastRows[idx].final_level = v.final_level || '';
+        lastRows[idx].halluc_e1 = v.halluc_e1 ?? '';
+        lastRows[idx].halluc_e2 = v.halluc_e2 ?? '';
+        lastRows[idx].final_hallucination = v.final_hallucination ?? '';
+        lastRows[idx].final_error_type = v.final_error_type || '';
 
         const rowEl = rowsEl[idx];
         if (rowEl) {
           renderJudgeCell(rowEl.querySelector('.j1-cell'), '.j1-badge', j1, nliPct, detTag);
           renderJudgeCell(rowEl.querySelector('.j2-cell'), '.j2-badge', j2, nliPct, detTag);
-          const cCell = rowEl.querySelector('.consensus-cell');
-          if (cCell) {
-            const nf = v.nivel_final || 'error';
-            const cls = nf === 'ninguna' ? 'b-ninguna' : nf === 'leve' ? 'b-leve' : 'b-grave';
-            const errBadge = v.error_tipo_final
-              ? `<span class="badge b-err">${escapeHtml(v.error_tipo_final)}</span>` : '';
+          const consensusCell = rowEl.querySelector('.consensus-cell');
+          if (consensusCell) {
+            const finalLevel = v.final_level || 'error';
+            const cls = finalLevel === 'ninguna' ? 'b-ninguna' : finalLevel === 'leve' ? 'b-leve' : 'b-grave';
+            const errBadge = v.final_error_type
+              ? `<span class="badge b-err">${escapeHtml(v.final_error_type)}</span>` : '';
             const tbInfo = j3
-              ? `<div class="meta"><strong>Desempate:</strong> ${escapeHtml(j3.judge_used)} → ${j3.puntuacion_obtenida} (${escapeHtml(j3.nivel_alucinacion)})</div><div class="meta">${escapeHtml(j3.observaciones || '')}</div>`
+              ? `<div class="meta"><strong>Desempate:</strong> ${escapeHtml(j3.judge_used)} → ${j3.score} (${escapeHtml(j3.hallucination_level)})</div><div class="meta">${escapeHtml(j3.notes || '')}</div>`
               : `<div class="meta">Acuerdo directo (sin costo de desempatador)</div>`;
-            cCell.innerHTML =
-              `<div><strong>Final: ${v.puntaje_final !== '' ? v.puntaje_final + ' / 5' : 'N/A'}</strong> <span class="badge ${cls}">${escapeHtml(nf)}</span>${errBadge}</div>` +
-              `<div class="meta">Aluc (0/1): E1=${v.aluc_e1} | E2=${v.aluc_e2} | Final=${v.alucinacion_final} | Dif: ${v.diferencia_puntaje === '' ? 'N/A' : v.diferencia_puntaje}</div>` +
+            consensusCell.innerHTML =
+              `<div><strong>Final: ${v.final_score !== '' ? v.final_score + ' / 5' : 'N/A'}</strong> <span class="badge ${cls}">${escapeHtml(finalLevel)}</span>${errBadge}</div>` +
+              `<div class="meta">Aluc (0/1): E1=${v.halluc_e1} | E2=${v.halluc_e2} | Final=${v.final_hallucination} | Dif: ${v.score_diff === '' ? 'N/A' : v.score_diff}</div>` +
               tbInfo;
           }
         }
@@ -522,22 +526,22 @@
 
     function exportCSV() {
       const headers = [
-        'id','ingenieria','especialidad','tipo','question','respuesta_referencia','provider','answer','latency_ms',
+        'id','engineering','specialty','question_type','question','reference_answer','provider','answer','latency_ms',
         'deterministic_match','nli_align_score','nli_contradiction_max','nli_contradiction_mean',
-        'juez1_usado','juez1_puntuacion','juez1_nivel','juez1_error_tipo','juez1_factscore','juez1_precision_factual',
-        'juez1_tasa_alucinacion','juez1_hechos_soportados','juez1_hechos_totales','juez1_hechos_contradictorios','juez1_observaciones',
-        'juez2_usado','juez2_puntuacion','juez2_nivel','juez2_error_tipo','juez2_factscore','juez2_precision_factual',
-        'juez2_tasa_alucinacion','juez2_hechos_soportados','juez2_hechos_totales','juez2_hechos_contradictorios','juez2_observaciones',
-        'desempate_activado','desempate_usado','desempate_puntuacion','desempate_nivel','desempate_error_tipo','desempate_observaciones',
-        'promedio_puntaje','diferencia_puntaje','acuerdo_alucinacion','puntaje_final','nivel_final',
-        'aluc_e1','aluc_e2','alucinacion_final','error_tipo_final'
+        'judge1_used','judge1_score','judge1_level','judge1_error_type','judge1_factscore','judge1_factual_precision',
+        'judge1_hallucination_rate','judge1_supported_facts','judge1_total_facts','judge1_contradictory_facts','judge1_notes',
+        'judge2_used','judge2_score','judge2_level','judge2_error_type','judge2_factscore','judge2_factual_precision',
+        'judge2_hallucination_rate','judge2_supported_facts','judge2_total_facts','judge2_contradictory_facts','judge2_notes',
+        'tiebreaker_triggered','tiebreaker_used','tiebreaker_score','tiebreaker_level','tiebreaker_error_type','tiebreaker_notes',
+        'avg_score','score_diff','hallucination_agreement','final_score','final_level',
+        'halluc_e1','halluc_e2','final_hallucination','final_error_type'
       ];
-      const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const esc = val => `"${String(val ?? '').replace(/"/g, '""')}"`;
       const csv = [headers.join(','), ...lastRows.map(r => headers.map(h => esc(r[h])).join(','))].join('\n');
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }));
-      a.download = 'resultados_evaluacion_panel_externo.csv';
-      a.click();
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }));
+      link.download = 'evaluation_results.csv';
+      link.click();
     }
 
     async function exportExcelColab() {
@@ -556,13 +560,13 @@
           throw new Error(err.detail || 'Error al generar el Excel.');
         }
         const blob = await res.blob();
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = 'Plantilla_Evaluacion_5_IAs_Colab.xlsx';
-        a.click();
-        document.getElementById('run-status').textContent = 'Plantilla Excel descargada lista para subir a 60351-IAs_COMPLETO.ipynb.';
-      } catch (e) {
-        document.getElementById('run-status').textContent = e.message;
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'Plantilla_Evaluacion_5_IAs_Colab.xlsx';
+        link.click();
+        document.getElementById('run-status').textContent = 'Plantilla Excel descargada y lista para Google Colab.';
+      } catch (err) {
+        document.getElementById('run-status').textContent = err.message;
       } finally {
         btn.disabled = false;
       }

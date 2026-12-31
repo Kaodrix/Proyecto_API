@@ -1,34 +1,59 @@
-# Secretos y entorno virtual
+# Secretos, credenciales y variables de entorno (nunca subir claves reales)
 .env
 .env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+credentials*.json
+*token*.json
+*api_key*
+
+# Entornos virtuales
 .venv/
 venv/
+env/
 
-# Cachés de Python
+# Cachés y compilados de Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+*$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Resultados exportados y bases de datos locales
-resultados_*.csv
-resultados_*.xlsx
-*.db
-*.sqlite
-*.sqlite3
-
-# Cachés o pesos de modelos si alguna vez se guardan dentro del proyecto
+# Caché local SQLite y pesos de modelos descargados
+cache/
 .cache/
 hf_cache/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
 *.bin
 *.pt
 *.safetensors
-cache/
-*.db-*
 
-# Editor y sistema operativo
+# Salidas generadas por lotes, consolidados y archivos personales de trabajo
+batch_outputs/
+salidas_lotes/
+batch_*.csv
+lote_*.csv
+consolidated_*.csv
+Lotes_Consolidado_*.csv
+resultados_*.csv
+resultados_*.xlsx
+Plantilla_Evaluacion_*_FINAL.xlsx
+Plantilla_Evaluacion_*_Colab.xlsx
+*.zip
+*.bak
+~$*.xlsx
+
+# Configuración del editor y archivos temporales del sistema operativo
 .vscode/
+.idea/
 *.log
 Thumbs.db
 .DS_Store
+desktop.ini

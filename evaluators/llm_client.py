@@ -1,7 +1,9 @@
-"""Cliente exclusivo de jueces externos independientes (sin solapamiento con las IAs evaluadas):
-- Juez 1 (primario): Mistral AI (mistral-large-latest)
-- Juez 2 (primario): Qwen / Alibaba Model Studio (qwen3.7-plus)
-- Desempatador (árbitro): Claude / Anthropic (claude-sonnet-5-6)
+"""Cliente del panel de jueces externos independientes.
+
+Mantiene separados a los jueces de las 5 IAs evaluadas para evitar sesgo de auto-preferencia:
+- Juez 1 (primario): Mistral AI
+- Juez 2 (primario): Qwen (Alibaba Model Studio)
+- Desempatador (árbitro): Claude (Anthropic), invocado solo cuando hay desacuerdo.
 """
 import asyncio
 import json
@@ -42,6 +44,7 @@ JUDGE_CONFIGS = {
 
 
 def get_available_judges() -> list[dict]:
+    """Lista únicamente los jueces que tienen su API key configurada en el entorno."""
     available = []
     for key, cfg in JUDGE_CONFIGS.items():
         if os.getenv(cfg["env_key"]):
@@ -54,6 +57,7 @@ def get_available_judges() -> list[dict]:
 
 
 def get_judge_model_name(judge_provider: str) -> str:
+    """Devuelve el nombre exacto del modelo configurado para un proveedor juez."""
     cfg = JUDGE_CONFIGS.get(judge_provider)
     return cfg["default_model"] if cfg else judge_provider
 
@@ -63,7 +67,7 @@ def resolve_judge_panel(
     judge_2: str = "qwen",
     tiebreaker_judge: str = "claude",
 ) -> tuple[str, str, str | None]:
-    """Resuelve el panel externo (juez_1, juez_2, desempatador) validando claves en .env."""
+    """Resuelve la terna (juez 1, juez 2, desempatador) verificando las claves en .env."""
     available = [j["key"] for j in get_available_judges()]
     if len(available) < 2:
         raise ValueError(
@@ -74,27 +78,28 @@ def resolve_judge_panel(
 
     preferred = ["mistral", "qwen", "claude"]
     chosen: list[str] = []
-    for req in (judge_1, judge_2):
-        if req != "auto" and req in available and req not in chosen:
-            chosen.append(req)
+    for requested in (judge_1, judge_2):
+        if requested != "auto" and requested in available and requested not in chosen:
+            chosen.append(requested)
     for candidate in preferred:
         if len(chosen) >= 2:
             break
         if candidate in available and candidate not in chosen:
             chosen.append(candidate)
 
-    tb: str | None = None
+    tiebreaker: str | None = None
     if tiebreaker_judge and tiebreaker_judge != "none":
         if tiebreaker_judge == "auto":
             remaining = [k for k in preferred if k in available and k not in chosen]
-            tb = remaining[0] if remaining else None
+            tiebreaker = remaining[0] if remaining else None
         elif tiebreaker_judge in available and tiebreaker_judge not in chosen:
-            tb = tiebreaker_judge
+            tiebreaker = tiebreaker_judge
 
-    return chosen[0], chosen[1], tb
+    return chosen[0], chosen[1], tiebreaker
+
 
 def _extract_content_text(content) -> str:
-    """Extrae texto plano tanto si content es str como si es lista de bloques (thinking + text)."""
+    """Extrae el texto útil ya sea que la API devuelva un string o una lista de bloques."""
     if isinstance(content, str):
         return content.strip()
     if isinstance(content, list):
@@ -113,6 +118,7 @@ def _extract_content_text(content) -> str:
 
 
 def _extract_json(raw_text: str) -> dict:
+    """Parsea el JSON del juez, recortando texto sobrante si el modelo agregó envoltura."""
     text = (raw_text or "").strip()
     if not text:
         raise ValueError("El juez devolvió una respuesta vacía.")
@@ -126,14 +132,15 @@ def _extract_json(raw_text: str) -> dict:
 
 
 async def _retry_transient(coro_factory, max_retries: int = 4):
+    """Reintenta llamadas con espera progresiva ante saturación o límites temporales de API."""
     for attempt in range(max_retries):
         try:
             return await coro_factory()
-        except Exception as e:
-            msg = str(e)
+        except Exception as exc:
+            msg = str(exc)
             is_transient = any(
-                k in msg.lower()
-                for k in (
+                token in msg.lower()
+                for token in (
                     "429", "503", "500", "529", "unavailable", "rate limit",
                     "high demand", "overloaded", "resource_exhausted",
                 )
@@ -150,9 +157,11 @@ async def _call_claude_json(
     model: str,
     max_output_tokens: int,
 ) -> tuple[dict, dict]:
+    """Invoca a Claude mediante el SDK de Anthropic exigiendo salida JSON pura."""
     from anthropic import AsyncAnthropic
+
     client = AsyncAnthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-    # En Claude Sonnet 5.6 no se envía temperature y el pensamiento adaptativo cuenta dentro de max_tokens
+    # En Claude Sonnet 5.6 no se envía temperature y el presupuesto incluye razonamiento interno
     max_tokens = max(max_output_tokens, 2048)
 
     resp = await _retry_transient(
@@ -163,7 +172,7 @@ async def _call_claude_json(
             messages=[{"role": "user", "content": prompt}],
         )
     )
-    text_parts = [b.text for b in resp.content if getattr(b, "type", "") == "text"]
+    text_parts = [block.text for block in resp.content if getattr(block, "type", "") == "text"]
     raw_text = "\n".join(text_parts).strip()
 
     usage = getattr(resp, "usage", None)
@@ -180,7 +189,7 @@ async def call_judge_json(
     judge_provider: str,
     max_output_tokens: int = MAX_JUDGE_TOKENS,
 ) -> tuple[dict, dict]:
-    """Invoca al juez externo configurado y retorna (json_dict, usage_dict)."""
+    """Consulta al juez externo indicado y devuelve (json_parseado, metadatos_de_uso)."""
     cfg = JUDGE_CONFIGS.get(judge_provider)
     if not cfg:
         raise ValueError(
@@ -198,7 +207,7 @@ async def call_judge_json(
     model_name = cfg["default_model"]
     uses_reasoning = cfg.get("reasoning_effort") not in (None, "", "none")
     max_tokens = max(max_output_tokens, 3072 if uses_reasoning else 800)
-    last_err = None
+    last_error = None
 
     for attempt in range(3):
         params = {
@@ -221,17 +230,17 @@ async def call_judge_json(
 
         resp = await _retry_transient(lambda p=params: client.chat.completions.create(**p))
         choice = resp.choices[0]
-        raw = _extract_content_text(choice.message.content)
+        raw_text = _extract_content_text(choice.message.content)
 
-        if not raw:
-            last_err = ValueError(f"El juez devolvió una respuesta vacía (finish_reason={choice.finish_reason}).")
+        if not raw_text:
+            last_error = ValueError(f"El juez devolvió una respuesta vacía (finish_reason={choice.finish_reason}).")
             if choice.finish_reason == "length":
                 max_tokens = min(max_tokens * 2, 4096)
             await asyncio.sleep(1.0 * (attempt + 1))
             continue
 
         try:
-            parsed = _extract_json(raw)
+            parsed = _extract_json(raw_text)
             usage = getattr(resp, "usage", None)
             meta = {
                 "model": model_name,
@@ -239,10 +248,10 @@ async def call_judge_json(
                 "tokens_out": int(getattr(usage, "completion_tokens", 0) or 0),
             }
             return parsed, meta
-        except json.JSONDecodeError as e:
-            last_err = e
+        except json.JSONDecodeError as exc:
+            last_error = exc
             if choice.finish_reason == "length":
                 max_tokens = min(max_tokens * 2, 4096)
             await asyncio.sleep(1.0 * (attempt + 1))
 
-    raise RuntimeError(f"Error en juez {judge_provider} tras 3 intentos: {last_err}")
+    raise RuntimeError(f"Error en juez {judge_provider} tras 3 intentos: {last_error}")
